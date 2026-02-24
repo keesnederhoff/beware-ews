@@ -193,7 +193,7 @@ class WW3Fetcher:
         for url in urls_to_try:
             try:
                 print(f"Trying: {url}")
-                ds = xr.open_dataset(url, engine='netcdf4')
+                ds = xr.open_dataset(url, engine='netcdf4', decode_timedelta=False)
                 print(f"✓ Successfully connected to: {url}")
                 break
             except Exception as e:
@@ -420,7 +420,7 @@ class WW3Fetcher:
         for url in urls_to_try:
             try:
                 print(f"Trying: {url}")
-                ds = xr.open_dataset(url, engine='netcdf4')
+                ds = xr.open_dataset(url, engine='netcdf4', decode_timedelta=False)
                 print(f"✓ Successfully connected to: {url}")
                 break
             except Exception as e:
@@ -1575,6 +1575,11 @@ def create_spatial_plots(
     n_times = len(spatial_data['time'])
     time_indices = np.arange(0, n_times, time_step_hours)
     
+    # Use fixed color scale for all plots
+    hs_vmin = 0.0
+    hs_vmax = 5.0
+    print(f'  Using fixed color scale: Hs range [{hs_vmin:.2f}, {hs_vmax:.2f}] m')
+    
     # Extract transect coordinates
     transect_lons = [t.longitude for t in transects]
     transect_lats = [t.latitude for t in transects]
@@ -1597,7 +1602,7 @@ def create_spatial_plots(
         lon_grid, lat_grid = np.meshgrid(lon_vals, lat_vals)
         
         im = ax.pcolormesh(lon_grid, lat_grid, hs_data.values, 
-                          shading='auto', cmap='viridis', vmin=0.5, vmax=2.5)
+                          shading='auto', cmap='viridis', vmin=hs_vmin, vmax=hs_vmax)
         
         # Add transect locations
         ax.plot(transect_lons, transect_lats, 'r^', markersize=10, 
@@ -1618,8 +1623,8 @@ def create_spatial_plots(
             
             ax.annotate('', xy=(arrow_x + dx, arrow_y + dy), xytext=(arrow_x, arrow_y),
                        xycoords='axes fraction',
-                       arrowprops=dict(arrowstyle='->', lw=3, color='white',
-                                     edgecolor='black', linewidth=0.5))
+                       arrowprops=dict(arrowstyle='->', lw=3, 
+                                     facecolor='white', edgecolor='black'))
             ax.text(arrow_x, arrow_y - 0.05, f'{mean_direction:.0f}°', 
                    transform=ax.transAxes, fontsize=10, fontweight='bold',
                    ha='center', va='top', color='white',
@@ -1660,7 +1665,8 @@ def create_comparison_plots(
     transects: List,
     output_dir: Path,
     n_snapshots: int = 12,
-    subfolder: str = "comparison_forecast"
+    subfolder: str = "comparison_forecast",
+    zoom_box: tuple = None
 ):
     """Create comparison plots of WW3 (offshore) vs SnapWave (nearshore).
     
@@ -1678,6 +1684,9 @@ def create_comparison_plots(
         Number of time snapshots to plot
     subfolder : str
         Subfolder name for output
+    zoom_box : tuple, optional
+        Zoom region as (lon_min, lon_max, lat_min, lat_max). If provided, creates
+        additional zoomed-in plots for each timestep.
     """
     import matplotlib.pyplot as plt
     
@@ -1686,16 +1695,17 @@ def create_comparison_plots(
         return None
     
     print(f"\n  Creating comparison plots ({n_snapshots} snapshots)...")
-    
+
     comparison_dir = output_dir / subfolder
     comparison_dir.mkdir(exist_ok=True)
-    
-    n_times = min(len(spatial_data['time']), len(snapwave_data['time']))
-    time_indices = np.linspace(0, n_times-1, min(n_snapshots, n_times), dtype=int)
-    
+
+    # Use SnapWave times as the reference (these are the coarsened timesteps)
+    n_snap_times = len(snapwave_data['time'])
+    time_indices = np.linspace(0, n_snap_times-1, min(n_snapshots, n_snap_times), dtype=int)
+
     transect_lons = [t.longitude for t in transects]
     transect_lats = [t.latitude for t in transects]
-    
+
     # Determine plot extent from SnapWave grid
     snap_lon_min = snapwave_data['mesh2d_node_x'].values.min()
     snap_lon_max = snapwave_data['mesh2d_node_x'].values.max()
@@ -1707,30 +1717,43 @@ def create_comparison_plots(
     extent = [snap_lon_min - buffer, snap_lon_max + buffer,
               snap_lat_min - buffer, snap_lat_max + buffer]
     
+    
+    # Use fixed color scale for all plots
+    hs_vmin = 0.0
+    hs_vmax = 3.0
+    hs_levels = np.arange(hs_vmin, hs_vmax + 0.5, 0.5)  # 0, 0.5, 1.0, ..., 5.0
+    
+    print(f'  Using fixed color scale: Hs range [{hs_vmin:.2f}, {hs_vmax:.2f}] m in {len(hs_levels)} levels')
+    
     fig_paths = []
     
-    for idx, time_idx in enumerate(time_indices):
+    for idx, snap_time_idx in enumerate(time_indices):
         fig, axes = plt.subplots(1, 2, figsize=(18, 8))
-        
-        time_val = spatial_data['time'].values[time_idx]
+
+        # Get the actual timestamp from SnapWave data
+        time_val = snapwave_data['time'].values[snap_time_idx]
         time_str = str(time_val)[:19].replace('T', ' ')
         time_filename = str(time_val)[:16].replace('T', '_').replace(':', '')
-        
+
+        # Find corresponding WW3 time index (nearest match)
+        ww3_times = spatial_data['time'].values
+        ww3_time_idx = np.argmin(np.abs(ww3_times - time_val))
+
         # Panel A: WW3
         ax1 = axes[0]
-        hs_ww3 = spatial_data['hs'].isel(time=time_idx).squeeze()
+        hs_ww3 = spatial_data['hs'].isel(time=ww3_time_idx).squeeze()
         lon_vals = spatial_data['lon'].values
         lat_vals = spatial_data['lat'].values
         lon_grid, lat_grid = np.meshgrid(lon_vals, lat_vals)
-        
+
         im1 = ax1.pcolormesh(lon_grid, lat_grid, hs_ww3.values,
-                            shading='auto', cmap='viridis', vmin=0.5, vmax=2.5)
+                            shading='auto', cmap='viridis', vmin=hs_vmin, vmax=hs_vmax)
         ax1.plot(transect_lons, transect_lats, 'r^', markersize=8,
                 markeredgecolor='white', markeredgewidth=1.5, label='Transects')
         
         # Add WW3 direction arrow
         if 'dp' in spatial_data.variables:
-            dp_ww3 = spatial_data['dp'].isel(time=time_idx).squeeze()
+            dp_ww3 = spatial_data['dp'].isel(time=ww3_time_idx).squeeze()
             mean_dir_ww3 = float(np.nanmean(dp_ww3.values))
             arrow_x, arrow_y = 0.08, 0.92
             angle_going_to = mean_dir_ww3 + 180
@@ -1749,8 +1772,6 @@ def create_comparison_plots(
                     ha='center', va='top', color='white',
                     bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.7))
         
-        cbar1 = plt.colorbar(im1, ax=ax1, orientation='vertical', pad=0.02)
-        cbar1.set_label('Hs [m]', fontsize=11)
         ax1.set_xlabel('Longitude [°E]', fontsize=11)
         ax1.set_ylabel('Latitude [°N]', fontsize=11)
         ax1.set_title('A) WW3 Offshore Forecast', fontsize=12, fontweight='bold')
@@ -1763,17 +1784,27 @@ def create_comparison_plots(
         ax2 = axes[1]
         hs_snap = None
         if 'hm0' in snapwave_data.variables:
-            hs_snap = snapwave_data['hm0'].isel(time=time_idx).values
+            hs_snap = snapwave_data['hm0'].isel(time=snap_time_idx).values
         elif 'Hm0' in snapwave_data.variables:
-            hs_snap = snapwave_data['Hm0'].isel(time=time_idx).values
+            hs_snap = snapwave_data['Hm0'].isel(time=snap_time_idx).values
         elif 'hs' in snapwave_data.variables:
-            hs_snap = snapwave_data['hs'].isel(time=time_idx).values
+            hs_snap = snapwave_data['hs'].isel(time=snap_time_idx).values
         
         if hs_snap is not None and 'mesh2d_node_x' in snapwave_data.variables:
             from matplotlib.tri import Triangulation
             
             x_coords = snapwave_data['mesh2d_node_x'].values
             y_coords = snapwave_data['mesh2d_node_y'].values
+            
+            # Mask invalid values (NaN, inf) in hs_snap
+            valid_mask = np.isfinite(hs_snap)
+            if not np.any(valid_mask):
+                print('    WARNING: All SnapWave Hs values are invalid (NaN/inf)')
+                hs_snap = None
+            elif not np.all(valid_mask):
+                # Replace invalid values with nearest valid value
+                hs_snap = np.nan_to_num(hs_snap, nan=0.0, posinf=hs_vmax, neginf=0.0)
+                print(f'    Masked {(~valid_mask).sum()} invalid values in SnapWave data')
             
             # Check if mesh connectivity is available (UGRID standard)
             if 'mesh2d_face_nodes' in snapwave_data.variables:
@@ -1807,20 +1838,20 @@ def create_comparison_plots(
                 if len(triangles) > 0:
                     triangles = np.array(triangles)
                     triang = Triangulation(x_coords, y_coords, triangles)
-                    sc = ax2.tricontourf(triang, hs_snap, levels=15, 
-                                        cmap='viridis', vmin=0.5, vmax=2.5)
+                    sc = ax2.tricontourf(triang, hs_snap, levels=hs_levels, 
+                                        cmap='viridis', vmin=hs_vmin, vmax=hs_vmax, extend='max')
                 else:
                     # Fallback: auto-triangulation
-                    sc = ax2.tricontourf(x_coords, y_coords, hs_snap, levels=15,
-                                        cmap='viridis', vmin=0.5, vmax=2.5)
+                    sc = ax2.tricontourf(x_coords, y_coords, hs_snap, levels=hs_levels,
+                                        cmap='viridis', vmin=hs_vmin, vmax=hs_vmax, extend='max')
             else:
                 # Auto-triangulation without connectivity
-                sc = ax2.tricontourf(x_coords, y_coords, hs_snap, levels=15,
-                                    cmap='viridis', vmin=0.5, vmax=2.5)
+                sc = ax2.tricontourf(x_coords, y_coords, hs_snap, levels=hs_levels,
+                                    cmap='viridis', vmin=hs_vmin, vmax=hs_vmax, extend='max')
             
             # Add SnapWave direction arrow
             if 'wd' in snapwave_data.variables:
-                wd_snap = snapwave_data['wd'].isel(time=time_idx).values
+                wd_snap = snapwave_data['wd'].isel(time=snap_time_idx).values
                 mean_dir_snap = float(np.nanmean(wd_snap))
                 arrow_x, arrow_y = 0.08, 0.92
                 angle_going_to = mean_dir_snap + 180
@@ -1839,8 +1870,10 @@ def create_comparison_plots(
                         ha='center', va='top', color='white',
                         bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.7))
             
-            cbar2 = plt.colorbar(sc, ax=ax2, orientation='vertical', pad=0.02)
-            cbar2.set_label('Hs [m]', fontsize=11)
+            # Add shared colorbar for both panels - positioned outside the plots
+            cbar_ax = fig.add_axes([0.92, 0.15, 0.02, 0.7])  # [left, bottom, width, height]
+            cbar = fig.colorbar(sc, cax=cbar_ax, orientation='vertical')
+            cbar.set_label('Hs [m]', fontsize=11, fontweight='bold')
         else:
             ax2.text(0.5, 0.5, 'SnapWave data\nnot available',
                     ha='center', va='center', transform=ax2.transAxes,
@@ -1858,20 +1891,122 @@ def create_comparison_plots(
         
         fig.suptitle(f'Wave Height Forecast: WW3 Offshore vs SnapWave Downscaled - {time_str}',
                     fontsize=14, fontweight='bold', y=0.98)
-        
-        plt.tight_layout(rect=[0, 0, 1, 0.96])
-        
+
+        plt.tight_layout(rect=[0, 0, 0.90, 0.96])  # Leave space on right for colorbar
+
         fig_path = comparison_dir / f"comparison_{time_filename}.png"
         plt.savefig(fig_path, dpi=150, bbox_inches='tight')
         plt.close()
-        
+
         fig_paths.append(fig_path)
         
+        # Create zoomed plot if zoom_box is provided
+        if zoom_box is not None:
+            zoom_lon_min, zoom_lon_max, zoom_lat_min, zoom_lat_max = zoom_box
+            zoom_extent = [zoom_lon_min, zoom_lon_max, zoom_lat_min, zoom_lat_max]
+            
+            fig_zoom, axes_zoom = plt.subplots(1, 2, figsize=(18, 8))
+            
+            # Panel A: WW3 (zoomed)
+            ax1z = axes_zoom[0]
+            im1z = ax1z.pcolormesh(lon_grid, lat_grid, hs_ww3.values,
+                                shading='auto', cmap='viridis', vmin=hs_vmin, vmax=hs_vmax)
+            ax1z.plot(transect_lons, transect_lats, 'r^', markersize=10,
+                    markeredgecolor='white', markeredgewidth=1.5, label='Transects')
+            
+            # Add transect labels for zoomed view
+            for t in transects:
+                if zoom_lon_min <= t.longitude <= zoom_lon_max and zoom_lat_min <= t.latitude <= zoom_lat_max:
+                    ax1z.annotate(t.id, (t.longitude, t.latitude), 
+                                xytext=(5, 5), textcoords='offset points',
+                                fontsize=8, color='white', fontweight='bold',
+                                bbox=dict(boxstyle='round,pad=0.2', facecolor='red', alpha=0.7))
+            
+            ax1z.set_xlabel('Longitude [°E]', fontsize=11)
+            ax1z.set_ylabel('Latitude [°N]', fontsize=11)
+            ax1z.set_title('A) WW3 Offshore Forecast (Zoomed)', fontsize=12, fontweight='bold')
+            ax1z.set_xlim(zoom_extent[0], zoom_extent[1])
+            ax1z.set_ylim(zoom_extent[2], zoom_extent[3])
+            ax1z.grid(True, alpha=0.3, linestyle='--')
+            ax1z.legend(loc='upper right', fontsize=9)
+            
+            # Panel B: SnapWave (zoomed)
+            ax2z = axes_zoom[1]
+            if hs_snap is not None and 'mesh2d_node_x' in snapwave_data.variables:
+                # Re-use same triangulation from main plot
+                if 'mesh2d_face_nodes' in snapwave_data.variables:
+                    face_nodes = snapwave_data['mesh2d_face_nodes'].values
+                    face_nodes = np.nan_to_num(face_nodes, nan=-1).astype(int)
+                    valid_indices = face_nodes[face_nodes >= 0]
+                    if len(valid_indices) > 0 and valid_indices.min() == 1:
+                        face_nodes = face_nodes - 1
+                    triangles = []
+                    for face in face_nodes:
+                        valid = face[(face >= 0) & (face < len(x_coords))]
+                        if len(valid) == 3:
+                            triangles.append(valid)
+                        elif len(valid) == 4:
+                            triangles.append([valid[0], valid[1], valid[2]])
+                            triangles.append([valid[0], valid[2], valid[3]])
+                        elif len(valid) > 4:
+                            for i in range(1, len(valid) - 1):
+                                triangles.append([valid[0], valid[i], valid[i+1]])
+                    if len(triangles) > 0:
+                        triangles = np.array(triangles)
+                        triang_z = Triangulation(x_coords, y_coords, triangles)
+                        sc_z = ax2z.tricontourf(triang_z, hs_snap, levels=hs_levels, 
+                                            cmap='viridis', vmin=hs_vmin, vmax=hs_vmax, extend='max')
+                    else:
+                        sc_z = ax2z.tricontourf(x_coords, y_coords, hs_snap, levels=hs_levels,
+                                            cmap='viridis', vmin=hs_vmin, vmax=hs_vmax, extend='max')
+                else:
+                    sc_z = ax2z.tricontourf(x_coords, y_coords, hs_snap, levels=hs_levels,
+                                        cmap='viridis', vmin=hs_vmin, vmax=hs_vmax, extend='max')
+                
+                # Add colorbar for zoomed plot
+                cbar_ax_z = fig_zoom.add_axes([0.92, 0.15, 0.02, 0.7])
+                cbar_z = fig_zoom.colorbar(sc_z, cax=cbar_ax_z, orientation='vertical')
+                cbar_z.set_label('Hs [m]', fontsize=11, fontweight='bold')
+            else:
+                ax2z.text(0.5, 0.5, 'SnapWave data\nnot available',
+                        ha='center', va='center', transform=ax2z.transAxes,
+                        fontsize=14, bbox=dict(boxstyle='round', facecolor='wheat'))
+            
+            ax2z.plot(transect_lons, transect_lats, 'r^', markersize=10,
+                    markeredgecolor='white', markeredgewidth=1.5, label='Transects')
+            
+            # Add transect labels for zoomed view
+            for t in transects:
+                if zoom_lon_min <= t.longitude <= zoom_lon_max and zoom_lat_min <= t.latitude <= zoom_lat_max:
+                    ax2z.annotate(t.id, (t.longitude, t.latitude), 
+                                xytext=(5, 5), textcoords='offset points',
+                                fontsize=8, color='white', fontweight='bold',
+                                bbox=dict(boxstyle='round,pad=0.2', facecolor='red', alpha=0.7))
+            
+            ax2z.set_xlabel('Longitude [°E]', fontsize=11)
+            ax2z.set_ylabel('Latitude [°N]', fontsize=11)
+            ax2z.set_title('B) SnapWave Nearshore Downscaled (Zoomed)', fontsize=12, fontweight='bold')
+            ax2z.set_xlim(zoom_extent[0], zoom_extent[1])
+            ax2z.set_ylim(zoom_extent[2], zoom_extent[3])
+            ax2z.grid(True, alpha=0.3, linestyle='--')
+            ax2z.legend(loc='upper right', fontsize=9)
+            
+            fig_zoom.suptitle(f'Wave Height Forecast (Zoomed): WW3 vs SnapWave - {time_str}',
+                        fontsize=14, fontweight='bold', y=0.98)
+            
+            plt.tight_layout(rect=[0, 0, 0.90, 0.96])
+            
+            fig_path_zoom = comparison_dir / f"comparison_{time_filename}_zoomed.png"
+            plt.savefig(fig_path_zoom, dpi=150, bbox_inches='tight')
+            plt.close()
+            
+            fig_paths.append(fig_path_zoom)
+
         if (idx + 1) % 5 == 0:
             print(f"    Completed {idx + 1}/{len(time_indices)} figures")
-    
+
     print(f"  All {len(fig_paths)} comparison figures saved to: {comparison_dir}")
-    
+
     return comparison_dir
 
 
@@ -1887,7 +2022,15 @@ def prepare_snapwave_inputs(
     water_levels: np.ndarray = None,
     constant_dspr: float = 20.0,
     constant_wl: float = 0.5,
-    coarsening_factor: int = 1
+    coarsening_factor: int = 1,
+    write_windlist: bool = False,
+    wind_speed_range: tuple = (5.0, 10.0),
+    wind_dir_range: tuple = (50.0, 90.0),
+    wind_era5_file: str = None,
+    wind_era5_dir: str = None,
+    wind_coord_lat: float = 9.1,
+    wind_coord_lon: float = 167.4,
+    average_period: bool = False
 ):
     """Prepare SnapWave boundary condition files from WW3 forecast.
     
@@ -1910,6 +2053,30 @@ def prepare_snapwave_inputs(
         Constant water level [m] (used if water_levels is None)
     coarsening_factor : int
         Use every Nth timestep (1=all, 2=every 2nd, etc.)
+    write_windlist : bool
+        If True, write a `windlistfile` containing time, wind speed, wind direction
+        (single value for whole grid) in the SnapWave run directory.
+    wind_speed_range : tuple
+        (min, max) wind speed range [m/s] for random generation (default: 5-10 m/s).
+        Ignored if wind_era5_file is provided.
+    wind_dir_range : tuple
+        (min, max) wind direction range [degrees] for random generation (default: 50-90°).
+        Ignored if wind_era5_file is provided.
+    wind_era5_file : str, optional
+        Path to ERA5 GRIB file to sample wind from. If provided, overrides random generation.
+    wind_era5_dir : str, optional
+        Directory containing per-year ERA5 GRIB files named like
+        'ERA5_meteo_instant_{year}.grib'. If provided, this directory is
+        searched first for per-year files; otherwise the directory of
+        `wind_era5_file` is used.
+    wind_coord_lat : float
+        Latitude of ERA5 sample point.
+    wind_coord_lon : float
+        Longitude of ERA5 sample point.
+    average_period : bool
+        If True, compute the average peak period across all boundary points for
+        each timestep and write that averaged Tp for every boundary point
+        (replaces per-point Tp values).
     """
     import shutil
     
@@ -1961,6 +2128,15 @@ def prepare_snapwave_inputs(
         bnd_dir[:, i] = spatial_data['dp'].isel(time=time_indices, lon=lon_idx, lat=lat_idx).values.flatten()
         # Apply water level to this boundary point
         bnd_zs[:, i] = wl_coarsened
+
+    # Optionally average Tp across boundary points
+    if average_period:
+        try:
+            avg_tp = np.nanmean(bnd_tp, axis=1)
+            bnd_tp = np.tile(avg_tp[:, None], (1, bnd_tp.shape[1]))
+            print(f"  Using average Tp across boundary points (average_period=True)")
+        except Exception as e:
+            print(f"  Warning: could not compute average Tp: {e}. Using original Tp values.")
     
     # Write boundary files
     def write_boundary_file(filename, data, times_sec):
@@ -1977,6 +2153,99 @@ def prepare_snapwave_inputs(
     write_boundary_file(snapwave_run_dir / "boundary_dir.txt", bnd_dir, times_seconds)
     write_boundary_file(snapwave_run_dir / "boundary_dspr.txt", bnd_dspr, times_seconds)
     write_boundary_file(snapwave_run_dir / "boundary_zs.txt", bnd_zs, times_seconds)
+    # Optionally write a single windlistfile (time, wind_speed, wind_dir) sampled from ERA5 at one location
+    if write_windlist:
+        try:
+            times = pd.to_datetime(spatial_data['time'].values)[time_indices]
+            start_year = int(times[0].year)
+            end_year = int(times[-1].year)
+            grib_files = []
+            # determine directory to search for per-year ERA5 files
+            if wind_era5_dir:
+                era_dir = Path(wind_era5_dir)
+            else:
+                era_dir = Path(wind_era5_file).parent if wind_era5_file else Path('.')
+
+            for yy in range(start_year, end_year + 1):
+                candidate = era_dir / f"ERA5_meteo_instant_{yy}.grib"
+                if candidate.exists():
+                    grib_files.append(str(candidate))
+
+            # fallback to single provided file
+            if not grib_files and wind_era5_file and Path(wind_era5_file).exists():
+                grib_files = [wind_era5_file]
+
+            n_times = len(times_seconds)
+            wind_speeds = np.random.uniform(wind_speed_range[0], wind_speed_range[1], size=n_times)
+            wind_dirs = np.random.uniform(wind_dir_range[0], wind_dir_range[1], size=n_times)
+
+            if grib_files:
+                print(f"  Opening ERA5 GRIB files: {len(grib_files)}", flush=True)
+                ds_w = xr.open_mfdataset(grib_files, engine='cfgrib', combine='by_coords')
+                lon_name = 'longitude' if 'longitude' in ds_w.coords else ('lon' if 'lon' in ds_w.coords else None)
+                lat_name = 'latitude' if 'latitude' in ds_w.coords else ('lat' if 'lat' in ds_w.coords else None)
+                if lon_name is None or lat_name is None:
+                    raise RuntimeError('Could not find lon/lat coordinates in ERA5 files')
+
+                u_var = None
+                v_var = None
+                for name in ['u10', 'u10m', 'u_10m', '10u']:
+                    if name in ds_w:
+                        u_var = name
+                        break
+                for name in ['v10', 'v10m', 'v_10m', '10v']:
+                    if name in ds_w:
+                        v_var = name
+                        break
+
+                if u_var is None or v_var is None:
+                    raise RuntimeError('u10/v10 variables not found in ERA5 files')
+
+                era_times = pd.to_datetime(ds_w['time'].values)
+                era_ts = np.array(era_times.view('int64'))
+                target_ts = np.array(times.view('int64'))
+                idx_map = np.abs(era_ts[:, None] - target_ts[None, :]).argmin(axis=0)
+
+                sample_lon = float(wind_coord_lon)
+                sample_lat = float(wind_coord_lat)
+                if ds_w[lon_name].values.max() > 180 and sample_lon < 0:
+                    sample_lon = sample_lon + 360
+
+                su = ds_w[u_var].sel({lon_name: sample_lon, lat_name: sample_lat}, method='nearest')
+                sv = ds_w[v_var].sel({lon_name: sample_lon, lat_name: sample_lat}, method='nearest')
+                uvals = np.atleast_1d(su.values).flatten()
+                vvals = np.atleast_1d(sv.values).flatten()
+
+                speed = np.sqrt(uvals**2 + vvals**2)
+                # meteorological wind direction (coming from) in degrees
+                wd = (270.0 - (np.degrees(np.arctan2(vvals, uvals)))) % 360.0
+
+                if speed.size >= len(idx_map):
+                    wind_speeds = speed[idx_map].astype(float)
+                else:
+                    wind_speeds[:speed.size] = speed.astype(float)
+
+                if wd.size >= len(idx_map):
+                    wind_dirs = wd[idx_map].astype(float)
+                else:
+                    wind_dirs[:wd.size] = wd.astype(float)
+
+                ds_w.close()
+
+            # write single-point windlistfile: time (s) , speed, dir
+            with open(snapwave_run_dir / "windlistfile", 'w') as f:
+                for t_idx, time_sec in enumerate(times_seconds):
+                    f.write(f"   {time_sec:.7e}   {float(wind_speeds[t_idx]):.7e}   {float(wind_dirs[t_idx]):.7e}\n")
+            print(f"  Windlist file written: windlistfile (first speed={wind_speeds[0]:.2f} m/s, dir={wind_dirs[0]:.1f}°)")
+
+        except Exception as e:
+            print(f"  Warning: could not extract ERA5 wind at point: {e}. Writing constant windlist.")
+            n_times = len(times_seconds)
+            wind_speeds = np.random.uniform(wind_speed_range[0], wind_speed_range[1], size=n_times)
+            wind_dirs = np.random.uniform(wind_dir_range[0], wind_dir_range[1], size=n_times)
+            with open(snapwave_run_dir / "windlistfile", 'w') as f:
+                for t_idx, time_sec in enumerate(times_seconds):
+                    f.write(f"   {time_sec:.7e}   {float(wind_speeds[t_idx]):.7e}   {float(wind_dirs[t_idx]):.7e}\n")
     
     # Update SnapWave.inp
     inp_file = snapwave_run_dir / "SnapWave.inp"
@@ -2046,7 +2315,7 @@ def run_snapwave(
                 [snapwave_exe],
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                timeout=3600
+                timeout=86400
             )
         
         map_file = snapwave_run_dir / "snapwave_map.nc"
@@ -2067,9 +2336,14 @@ def run_snapwave(
 def extract_snapwave_at_transects(
     snapwave_data: 'xr.Dataset',
     spatial_data: 'xr.Dataset',
-    transects: List
+    transects: List,
+    min_depth: float = 20.0
 ) -> Dict:
     """Extract SnapWave results at transect locations.
+    
+    Finds the nearest grid point that is at least at the specified minimum depth.
+    This ensures wave conditions are extracted from deep water where the model
+    is more reliable, avoiding shallow reef areas.
     
     Parameters
     ----------
@@ -2079,6 +2353,9 @@ def extract_snapwave_at_transects(
         WW3 spatial data (for fallback Tp)
     transects : list
         List of Transect objects
+    min_depth : float, optional
+        Minimum water depth [m] for extraction point (default: 20.0).
+        The function will find the nearest point with depth >= min_depth.
     
     Returns
     -------
@@ -2089,6 +2366,31 @@ def extract_snapwave_at_transects(
     
     mesh_x = snapwave_data['mesh2d_node_x'].values
     mesh_y = snapwave_data['mesh2d_node_y'].values
+    
+    # Find depth variable (try common names)
+    depth_var = None
+    depth_values = None
+    for var in ['mesh2d_node_z', 'mesh2d_waterdepth', 'depth', 'waterdepth', 'zb', 'bedlevel']:
+        if var in snapwave_data.variables:
+            depth_var = var
+            depth_values = snapwave_data[var].values
+            # If it's bed level (negative down), convert to positive depth
+            if var in ['zb', 'bedlevel', 'mesh2d_node_z']:
+                depth_values = -depth_values  # Convert bed level to depth
+            break
+    
+    if depth_values is None:
+        print(f"  WARNING: No depth variable found in SnapWave output. Using nearest point without depth filtering.")
+        use_depth_filter = False
+    else:
+        use_depth_filter = True
+        # Handle time-varying depth (e.g., with water level)
+        if depth_values.ndim > 1:
+            # Use mean depth over time
+            depth_values = np.nanmean(depth_values, axis=0)
+        print(f"  Using depth filtering: min_depth = {min_depth:.1f} m")
+        n_deep = np.sum(depth_values >= min_depth)
+        print(f"  Found {n_deep} nodes with depth >= {min_depth:.1f} m (out of {len(depth_values)} total)")
     
     # Find wave height variable
     hs_var = None
@@ -2111,7 +2413,24 @@ def extract_snapwave_at_transects(
     for transect in transects:
         distances = np.sqrt((mesh_x - transect.longitude)**2 + 
                            (mesh_y - transect.latitude)**2)
-        nearest_idx = np.argmin(distances)
+        
+        if use_depth_filter:
+            # Create mask for points with sufficient depth
+            deep_mask = depth_values >= min_depth
+            
+            if not np.any(deep_mask):
+                print(f"  WARNING: No points found with depth >= {min_depth:.1f} m for {transect.id}. Using nearest point.")
+                nearest_idx = np.argmin(distances)
+            else:
+                # Set distance to infinity for shallow points
+                masked_distances = np.where(deep_mask, distances, np.inf)
+                nearest_idx = np.argmin(masked_distances)
+                
+                actual_depth = depth_values[nearest_idx]
+                actual_distance = distances[nearest_idx]
+                print(f"    {transect.id}: using node at depth={actual_depth:.1f}m, distance={actual_distance:.4f}°")
+        else:
+            nearest_idx = np.argmin(distances)
         
         hs_ts = snapwave_data[hs_var].isel(nmesh2d_node=nearest_idx).values
         
@@ -2130,7 +2449,9 @@ def extract_snapwave_at_transects(
             'hs': hs_ts,
             'tp': tp_ts,
             'lon': transect.longitude,
-            'lat': transect.latitude
+            'lat': transect.latitude,
+            'extraction_node_idx': nearest_idx,
+            'extraction_depth': depth_values[nearest_idx] if use_depth_filter else None
         }
     
     return transect_wave_data

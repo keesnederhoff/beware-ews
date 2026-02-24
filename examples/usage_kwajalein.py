@@ -8,13 +8,18 @@ Usage:
     python usage_roi.py
 """
 
+# Standard packages
+import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import xarray as xr
 from pathlib import Path
 from datetime import datetime
+import matplotlib.pyplot as plt
 
 # Import forecasting tools
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from beware_ews import (
     WaveRunupForecaster,
     create_transect_visualizations,
@@ -27,7 +32,7 @@ from beware_ews import (
     get_kwajalein_constituents
 )
 
-def get_output_directory(area_name: str = "kwajalein", base_dir: str = r"m:\ews_roi_namur\04_model_runs") -> Path:
+def get_output_directory(area_name: str = "kwajalein", base_dir: str = r"m:\ews_roi_namur\04_model_runs\snapwave_realtime") -> Path:
     """Create timestamped output directory for forecasts.
     
     Parameters
@@ -59,6 +64,206 @@ def get_output_directory(area_name: str = "kwajalein", base_dir: str = r"m:\ews_
     return output_dir
 
 
+def plot_model_extent(
+    snapwave_template_dir: Path,
+    transects: list,
+    output_dir: Path,
+    title: str = "SnapWave Model Extent and Boundary Points",
+    zoom_box: tuple = None
+):
+    """Create a plot showing the model extent, boundary points, and transect locations.
+    
+    Parameters
+    ----------
+    snapwave_template_dir : Path
+        Path to the SnapWave template directory containing bndpoints.txt and boundary.enc
+    transects : list
+        List of Transect objects with longitude and latitude attributes
+    output_dir : Path
+        Directory to save the output plot
+    title : str
+        Plot title
+    zoom_box : tuple, optional
+        Zoom region as (lon_min, lon_max, lat_min, lat_max). If provided, creates
+        a second zoomed-in plot of this region.
+    
+    Returns
+    -------
+    Path or None
+        Path to the saved figure, or None if files not found
+    """
+    print("\n  Creating model extent plot...")
+    
+    bnd_points_file = snapwave_template_dir / "bndpoints.txt"
+    boundary_enc_file = snapwave_template_dir / "boundary.enc"
+    grid_file = snapwave_template_dir / "Kwajalein_net.nc"
+    
+    if not bnd_points_file.exists():
+        print(f"  WARNING: Boundary points file not found: {bnd_points_file}")
+        return None
+    
+    # Load boundary points (forcing locations)
+    bnd_points = np.loadtxt(bnd_points_file)
+    bnd_lons = bnd_points[:, 0]
+    bnd_lats = bnd_points[:, 1]
+    print(f"  Loaded {len(bnd_points)} boundary forcing points")
+    
+    # Load model extent polygon if available
+    extent_lons, extent_lats = None, None
+    if boundary_enc_file.exists():
+        extent_data = np.loadtxt(boundary_enc_file)
+        extent_lons = extent_data[:, 0]
+        extent_lats = extent_data[:, 1]
+        print(f"  Loaded model extent polygon ({len(extent_data)} vertices)")
+    
+    # Load grid mesh if available
+    mesh_x, mesh_y = None, None
+    if grid_file.exists():
+        try:
+            grid_ds = xr.open_dataset(grid_file)
+            # Try different variable names for mesh coordinates
+            for x_name in ['mesh2d_node_x', 'node_x', 'x']:
+                if x_name in grid_ds:
+                    mesh_x = grid_ds[x_name].values
+                    break
+            for y_name in ['mesh2d_node_y', 'node_y', 'y']:
+                if y_name in grid_ds:
+                    mesh_y = grid_ds[y_name].values
+                    break
+            if mesh_x is not None and mesh_y is not None:
+                print(f"  Loaded grid mesh ({len(mesh_x)} nodes)")
+            grid_ds.close()
+        except Exception as e:
+            print(f"  Could not load grid mesh: {e}")
+    
+    # Extract transect coordinates
+    transect_lons = [t.longitude for t in transects]
+    transect_lats = [t.latitude for t in transects]
+    
+    # Create the figure
+    fig, ax = plt.subplots(figsize=(12, 10))
+    
+    # Plot grid mesh nodes (if available) - small grey dots
+    if mesh_x is not None and mesh_y is not None:
+        ax.scatter(mesh_x, mesh_y, s=0.5, c='lightgray', alpha=0.5, label='Grid nodes')
+    
+    # Plot model extent polygon (if available)
+    if extent_lons is not None and extent_lats is not None:
+        # Close the polygon by appending first point
+        ext_lons_closed = np.append(extent_lons, extent_lons[0])
+        ext_lats_closed = np.append(extent_lats, extent_lats[0])
+        ax.plot(ext_lons_closed, ext_lats_closed, 'b-', linewidth=2, 
+                label='Model extent', zorder=2)
+        ax.fill(ext_lons_closed, ext_lats_closed, alpha=0.1, color='blue')
+    
+    # Plot boundary forcing points
+    ax.scatter(bnd_lons, bnd_lats, s=60, c='orange', marker='s', 
+               edgecolors='black', linewidths=0.5, label='Boundary forcing points', zorder=3)
+    
+    # Plot transect locations
+    ax.scatter(transect_lons, transect_lats, s=100, c='red', marker='^',
+               edgecolors='white', linewidths=1.5, label='Transect locations', zorder=4)
+    
+    # Add transect labels
+    for t in transects:
+        ax.annotate(t.id, (t.longitude, t.latitude), 
+                    xytext=(5, 5), textcoords='offset points',
+                    fontsize=8, color='darkred', fontweight='bold')
+    
+    # Formatting
+    ax.set_xlabel('Longitude [°E]', fontsize=12)
+    ax.set_ylabel('Latitude [°N]', fontsize=12)
+    ax.set_title(title, fontsize=14, fontweight='bold')
+    ax.grid(True, alpha=0.3, linestyle='--')
+    ax.legend(loc='upper right', fontsize=10)
+    ax.set_aspect('equal', adjustable='box')
+    
+    # Add extent info text box
+    info_text = f"Boundary points: {len(bnd_points)}\nTransects: {len(transects)}"
+    if extent_lons is not None:
+        info_text += f"\nExtent: [{extent_lons.min():.2f}°E, {extent_lons.max():.2f}°E]"
+        info_text += f"\n        [{extent_lats.min():.2f}°N, {extent_lats.max():.2f}°N]"
+    ax.text(0.02, 0.02, info_text, transform=ax.transAxes, fontsize=9,
+            verticalalignment='bottom', bbox=dict(boxstyle='round', facecolor='white', alpha=0.9))
+    
+    plt.tight_layout()
+    
+    # Save figure
+    fig_path = output_dir / "model_extent_boundary_points.png"
+    plt.savefig(fig_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: {fig_path}")
+    
+    # Create zoomed-in plot if zoom_box is provided
+    if zoom_box is not None:
+        zoom_lon_min, zoom_lon_max, zoom_lat_min, zoom_lat_max = zoom_box
+        
+        fig_zoom, ax_zoom = plt.subplots(figsize=(12, 10))
+        
+        # Plot grid mesh nodes (if available) - small grey dots
+        if mesh_x is not None and mesh_y is not None:
+            ax_zoom.scatter(mesh_x, mesh_y, s=1, c='lightgray', alpha=0.5, label='Grid nodes')
+        
+        # Plot model extent polygon (if available)
+        if extent_lons is not None and extent_lats is not None:
+            ext_lons_closed = np.append(extent_lons, extent_lons[0])
+            ext_lats_closed = np.append(extent_lats, extent_lats[0])
+            ax_zoom.plot(ext_lons_closed, ext_lats_closed, 'b-', linewidth=2, 
+                    label='Model extent', zorder=2)
+            ax_zoom.fill(ext_lons_closed, ext_lats_closed, alpha=0.1, color='blue')
+        
+        # Plot boundary forcing points
+        ax_zoom.scatter(bnd_lons, bnd_lats, s=80, c='orange', marker='s', 
+                   edgecolors='black', linewidths=0.5, label='Boundary forcing points', zorder=3)
+        
+        # Plot transect locations
+        ax_zoom.scatter(transect_lons, transect_lats, s=120, c='red', marker='^',
+                   edgecolors='white', linewidths=1.5, label='Transect locations', zorder=4)
+        
+        # Add transect labels (larger font for zoom)
+        for t in transects:
+            ax_zoom.annotate(t.id, (t.longitude, t.latitude), 
+                        xytext=(5, 5), textcoords='offset points',
+                        fontsize=9, color='darkred', fontweight='bold')
+        
+        # Set zoom limits
+        ax_zoom.set_xlim(zoom_lon_min, zoom_lon_max)
+        ax_zoom.set_ylim(zoom_lat_min, zoom_lat_max)
+        
+        # Formatting
+        ax_zoom.set_xlabel('Longitude [°E]', fontsize=12)
+        ax_zoom.set_ylabel('Latitude [°N]', fontsize=12)
+        ax_zoom.set_title(f"{title} (Zoomed)", fontsize=14, fontweight='bold')
+        ax_zoom.grid(True, alpha=0.3, linestyle='--')
+        ax_zoom.legend(loc='upper right', fontsize=10)
+        ax_zoom.set_aspect('equal', adjustable='box')
+        
+        # Add zoom extent info text box
+        # Count items within zoom box
+        bnd_in_zoom = np.sum((bnd_lons >= zoom_lon_min) & (bnd_lons <= zoom_lon_max) & 
+                            (bnd_lats >= zoom_lat_min) & (bnd_lats <= zoom_lat_max))
+        transects_in_zoom = sum(1 for t in transects if 
+                               zoom_lon_min <= t.longitude <= zoom_lon_max and 
+                               zoom_lat_min <= t.latitude <= zoom_lat_max)
+        
+        info_text_zoom = f"Boundary points in view: {bnd_in_zoom}\nTransects in view: {transects_in_zoom}"
+        info_text_zoom += f"\nZoom: [{zoom_lon_min:.2f}°E, {zoom_lon_max:.2f}°E]"
+        info_text_zoom += f"\n      [{zoom_lat_min:.2f}°N, {zoom_lat_max:.2f}°N]"
+        ax_zoom.text(0.02, 0.02, info_text_zoom, transform=ax_zoom.transAxes, fontsize=9,
+                verticalalignment='bottom', bbox=dict(boxstyle='round', facecolor='white', alpha=0.9))
+        
+        plt.tight_layout()
+        
+        # Save zoomed figure
+        fig_path_zoom = output_dir / "model_extent_boundary_points_zoomed.png"
+        plt.savefig(fig_path_zoom, dpi=150, bbox_inches='tight')
+        plt.close()
+        
+        print(f"  Saved: {fig_path_zoom}")
+    
+    return fig_path
+
 def main():
     """Run Kwajalein Atoll wave runup forecast."""
     print("\n" + "="*70)
@@ -77,18 +282,19 @@ def main():
     print(f"Output directory: {output_dir}")
     
     # Kwajalein file paths
-    beware2_path = r"m:\ews_roi_namur\01_data\BEWARE2data.nc"
-    transects_shp = r'm:\ews_roi_namur\03_model_setup\input\kwajalein_transects.shp'
-    snapwave_template = Path(r"m:\ews_roi_namur\03_model_setup\snapwave\01_kwajalein")
-    snapwave_exe = r"d:\Git\SnapWave\SnapWave\x64\Release\snapwave.exe"
+    beware2_path        = r"m:\ews_roi_namur\01_data\BEWARE2data.nc"
+    transects_shp       = r'm:\ews_roi_namur\03_model_setup\input\kwajalein_transects.shp'
+    snapwave_template   = Path(r"m:\ews_roi_namur\03_model_setup\snapwave\01_kwajalein_opt")
+    snapwave_exe        = r"d:\Git\SnapWave\SnapWave\x64\Release\snapwave.exe"
     
     # Forecast configuration
-    FORECAST_HOURS = 168  # 7 days
-    HISTORICAL_DAYS = 1   # 1 day history
-    BEWARE2_PROFILE_IDX = 0
-    COARSENING_FACTOR = 3  # 3-hourly for SnapWave (from hourly WW3)
-    USE_TIDAL_PREDICTION = True  # Use tidal constituents for water level
-    CONSTANT_WATER_LEVEL = 0.5   # Fallback if not using tidal prediction (m above MSL)
+    FORECAST_HOURS          = 4*24      # 4 days
+    HISTORICAL_DAYS         = 1         # 1 day history
+    BEWARE2_PROFILE_IDX     = 0
+    COARSENING_FACTOR       = 12        # hourly for SnapWave (from hourly WW3)
+    USE_TIDAL_PREDICTION    = True      # Use tidal constituents for water level
+    CONSTANT_WATER_LEVEL    = 0.5       # Fallback if not using tidal prediction (m above MSL)
+    MIN_EXTRACTION_DEPTH    = 50.0      # Minimum water depth [m] for SnapWave extraction
     
     # =================================================================
     # INITIALIZE FORECASTER & LOAD TRANSECTS
@@ -104,6 +310,22 @@ def main():
     print(f"Loaded {len(transects)} transects")
     
     # =================================================================
+    # PLOT MODEL EXTENT AND BOUNDARY POINTS
+    # =================================================================
+    
+    print("\n" + "="*70)
+    print("MODEL SETUP: EXTENT AND BOUNDARY POINTS")
+    print("="*70)
+    
+    plot_model_extent(
+        snapwave_template_dir=snapwave_template,
+        transects=transects,
+        output_dir=output_dir,
+        title="Kwajalein SnapWave Model Extent and Boundary Points",
+        zoom_box=(166.25, 168.25, 8.25, 9.75)  # Zoomed view around Kwajalein Atoll
+    )
+    
+    # =================================================================
     # STEP 1: FETCH WW3 OFFSHORE FORECAST
     # =================================================================
     
@@ -111,12 +333,9 @@ def main():
     print("STEP 1: FETCHING SPATIAL WW3 FORECAST")
     print("="*70)
     
-    # Define bounding box around transects
-    lons = [t.longitude for t in transects]
-    lats = [t.latitude for t in transects]
-    buffer = 0.5
-    lon_min, lon_max = min(lons) - buffer, max(lons) + buffer
-    lat_min, lat_max = min(lats) - buffer, max(lats) + buffer
+    # Define bounding box around transects (fixed large domain for Kwajalein region)
+    lon_min, lon_max = 162.0, 172.0
+    lat_min, lat_max = 5.0, 13.0
     
     print(f"  Bounding box: lon=[{lon_min:.4f}, {lon_max:.4f}], "
           f"lat=[{lat_min:.4f}, {lat_max:.4f}]")
@@ -191,7 +410,10 @@ def main():
             water_levels=tide_levels if USE_TIDAL_PREDICTION else None,
             constant_dspr=20.0,
             constant_wl=CONSTANT_WATER_LEVEL,
-            coarsening_factor=COARSENING_FACTOR
+            coarsening_factor=COARSENING_FACTOR,
+            write_windlist=True,
+            wind_speed_range=(5.0, 10.0),
+            wind_dir_range=(50.0, 90.0)
         )
         
         if USE_TIDAL_PREDICTION:
@@ -212,7 +434,8 @@ def main():
                 transects=transects,
                 output_dir=output_dir,
                 n_snapshots=6,
-                subfolder="03_downscaled_forecast"
+                subfolder="03_downscaled_forecast",
+                zoom_box=(166.85, 167.80, 8.65, 9.45)  # Zoomed view around Kwajalein Atoll
             )
         else:
             print("  SnapWave failed - will use WW3 offshore data")
@@ -235,7 +458,8 @@ def main():
             transect_wave_data = extract_snapwave_at_transects(
                 snapwave_data=snapwave_data,
                 spatial_data=spatial_data,
-                transects=transects
+                transects=transects,
+                min_depth=MIN_EXTRACTION_DEPTH
             )
             
             for t_id, data in transect_wave_data.items():
@@ -367,6 +591,7 @@ def main():
     print("="*70)
     print(f"\nOutput directory: {output_dir}")
     print("\nGenerated files:")
+    print("  - model_extent_boundary_points.png (model setup overview)")
     print("  - kwajalein_runup_forecast.csv (combined data)")
     print("  - spatial_wave_forecast.nc (WW3 gridded data)")
     print("  - 01_original_forecast/ (WW3 spatial maps)")
