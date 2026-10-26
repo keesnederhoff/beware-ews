@@ -66,6 +66,7 @@ class RunupResult:
     tp_input: np.ndarray     # Input Tp used
     wl_input: np.ndarray     # Input water level used
     rrp_id: str              # Representative Reef Profile ID used
+    r2_percentiles: Optional[np.ndarray] = None  # [n_times, n_estimates] percentile estimates
 
 
 # =============================================================================
@@ -194,10 +195,10 @@ class WW3Fetcher:
             try:
                 print(f"Trying: {url}")
                 ds = xr.open_dataset(url, engine='netcdf4', decode_timedelta=False)
-                print(f"✓ Successfully connected to: {url}")
+                print(f"[OK] Successfully connected to: {url}")
                 break
             except Exception as e:
-                print(f"✗ Failed: {str(e)[:100]}")
+                print(f"[FAIL] {str(e)[:100]}")
                 continue
         else:
             # All URLs failed
@@ -412,7 +413,8 @@ class WW3Fetcher:
             Spatial wave conditions dataset
         """
         if variables is None:
-            variables = ['htsgwsfc', 'perpwsfc', 'dirpwsfc']  # Hs, Tp, Dp
+            # Hs, Tp, Dp + 10-m wind components (graceful if absent in dataset)
+            variables = ['htsgwsfc', 'perpwsfc', 'dirpwsfc', 'ugrdsfc', 'vgrdsfc']
         
         # Try multiple URLs
         urls_to_try = self._get_all_possible_urls()
@@ -421,10 +423,10 @@ class WW3Fetcher:
             try:
                 print(f"Trying: {url}")
                 ds = xr.open_dataset(url, engine='netcdf4', decode_timedelta=False)
-                print(f"✓ Successfully connected to: {url}")
+                print(f"[OK] Successfully connected to: {url}")
                 break
             except Exception as e:
-                print(f"✗ Failed: {str(e)[:100]}")
+                print(f"[FAIL] {str(e)[:100]}")
                 continue
         else:
             print("All data sources failed.")
@@ -487,12 +489,16 @@ class WW3Fetcher:
             
             # Extract and rename variables
             var_mapping = {
-                'hs': ['hs', 'Significant_height_of_combined_wind_waves_and_swell_surface', 
+                'hs': ['hs', 'Significant_height_of_combined_wind_waves_and_swell_surface',
                        'Thgt', 'htsgwsfc', 'swh', 'significant_wave_height'],
                 'tp': ['tp', 'Primary_wave_mean_period_surface', 'peak_period',
                        'Tper', 'perpwsfc', 'pp1d', 'peak_wave_period'],
                 'dp': ['dir', 'Primary_wave_direction_surface', 'mean_wave_direction',
-                       'Tdir', 'dirpwsfc', 'dp', 'peak_wave_direction']
+                       'Tdir', 'dirpwsfc', 'dp', 'peak_wave_direction'],
+                # Optional 10-m wind components (for 4D LUT). Absent in many WW3 products
+                # so we silently skip if not present.
+                'u10': ['u10', 'uwnd', 'ugrdsfc', 'u_10m', 'u10m'],
+                'v10': ['v10', 'vwnd', 'vgrdsfc', 'v_10m', 'v10m'],
             }
             
             # Find and rename variables
@@ -524,16 +530,15 @@ class WW3Fetcher:
 class TransectDownscaler:
     """
     Downscales offshore wave conditions to coastal transects.
-    
+
     Methods
     -------
     - direct : Direct application of offshore conditions (no transformation)
     - shoaling : Simple shoaling transformation (future)
-    - refraction : Snell's law refraction (future)
-    - lookup : Pre-computed lookup tables (future)
+    - lookup : Pre-computed lookup tables (see wave_lut module)
     """
-    
-    METHODS = ['direct', 'shoaling', 'refraction', 'lookup']
+
+    METHODS = ['direct', 'shoaling', 'lookup']
     
     def __init__(self, method: str = 'direct'):
         """
@@ -669,6 +674,16 @@ class TransectDownscaler:
 # BEWARE2 Database Interface
 # =============================================================================
 
+def _weighted_percentile(values: np.ndarray, weights: np.ndarray, percentiles: List[float]) -> np.ndarray:
+    """Compute weighted percentiles of a 1-D array."""
+    order = np.argsort(values)
+    vals_sorted = values[order]
+    wts_sorted = weights[order]
+    cum_wts = np.cumsum(wts_sorted)
+    cum_wts /= cum_wts[-1]
+    return np.interp(np.array(percentiles) / 100.0, cum_wts, vals_sorted)
+
+
 class BEWARE2Database:
     """
     Interface to the BEWARE2 reef runup database.
@@ -747,6 +762,56 @@ class BEWARE2Database:
         # Build KD-tree for nearest neighbor fallback
         self._kdtree = cKDTree(self.condition_coords)
         
+    def _find_gmind_neighbors(
+        self,
+        query_point: np.ndarray
+    ) -> Tuple[List[int], np.ndarray]:
+        """
+        Find the 8 bounding hypercube corners and GMIND weights.
+
+        Implements Van Dongeren et al. (2024) NHESS Eqs. 2-3: Geometric Mean
+        Inverse Normalized Distance weighting across the 2^3 = 8 bracketing
+        database conditions in (Hs, Tp, WL) forcing space.
+
+        Returns condition indices into self.r2_data and normalized weights.
+        """
+        hs_q, tp_q, wl_q = query_point
+
+        def bracket(val, unique_vals):
+            idx = int(np.clip(np.searchsorted(unique_vals, val), 1, len(unique_vals) - 1))
+            return unique_vals[idx - 1], unique_vals[idx]
+
+        hs_lo, hs_hi = bracket(hs_q, self.hs_unique)
+        tp_lo, tp_hi = bracket(tp_q, self.tp_unique)
+        wl_lo, wl_hi = bracket(wl_q, self.wl_unique)
+
+        delta_hs = hs_hi - hs_lo
+        delta_tp = tp_hi - tp_lo
+        delta_wl = wl_hi - wl_lo
+
+        corners = [
+            (hs, tp, wl)
+            for hs in [hs_lo, hs_hi]
+            for tp in [tp_lo, tp_hi]
+            for wl in [wl_lo, wl_hi]
+        ]
+
+        J = 3
+        scores = []
+        for (hs_c, tp_c, wl_c) in corners:
+            f_hs = (1 - abs(hs_c - hs_q) / delta_hs) if delta_hs > 0 else 1.0
+            f_tp = (1 - abs(tp_c - tp_q) / delta_tp) if delta_tp > 0 else 1.0
+            f_wl = (1 - abs(wl_c - wl_q) / delta_wl) if delta_wl > 0 else 1.0
+            scores.append((f_hs * f_tp * f_wl) ** (1.0 / J))
+
+        scores = np.array(scores)
+        score_sum = scores.sum()
+        weights = scores / score_sum if score_sum > 1e-12 else np.ones(8) / 8.0
+
+        cond_indices = [int(self._kdtree.query(np.array(c))[1]) for c in corners]
+
+        return cond_indices, weights
+
     def get_profile_ids(self) -> List[str]:
         """Return list of available RRP IDs."""
         return self.rrp_ids.copy()
@@ -886,9 +951,515 @@ class BEWARE2Database:
             rrp_id=self.rrp_ids[profile_idx]
         )
     
+    def query_runup_all_profiles(
+        self,
+        hs: np.ndarray,
+        tp: np.ndarray,
+        wl: np.ndarray,
+        method: str = 'linear'
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Query R2% runup for ALL 195 profiles at once.
+
+        Parameters
+        ----------
+        hs, tp, wl : array-like
+            Forcing conditions (same length)
+        method : str
+            Interpolation method: 'linear' or 'nearest'
+
+        Returns
+        -------
+        r2_mean_all : ndarray, shape [n_times, n_profiles]
+            Mean R2% for each timestep and profile
+        r2_std_all : ndarray, shape [n_times, n_profiles]
+            Std R2% for each timestep and profile
+        """
+        hs = np.atleast_1d(hs)
+        tp = np.atleast_1d(tp)
+        wl = np.atleast_1d(wl)
+        n_points = len(hs)
+        query_points = np.column_stack([hs, tp, wl])
+
+        if method == 'nearest':
+            _, indices = self._kdtree.query(query_points)
+            r2_mean_all = self._r2_mean[indices, :]  # [n_times, n_profiles]
+            r2_std_all = self._r2_std[indices, :]
+        elif method == 'linear':
+            r2_mean_all = np.zeros((n_points, self.n_profiles))
+            r2_std_all = np.zeros((n_points, self.n_profiles))
+            for i, qp in enumerate(query_points):
+                distances, indices = self._kdtree.query(qp, k=8)
+                if distances[0] < 1e-10:
+                    r2_mean_all[i, :] = self._r2_mean[indices[0], :]
+                    r2_std_all[i, :] = self._r2_std[indices[0], :]
+                else:
+                    weights = 1.0 / distances
+                    weights /= weights.sum()
+                    r2_mean_all[i, :] = weights @ self._r2_mean[indices, :]
+                    r2_std_all[i, :] = weights @ self._r2_std[indices, :]
+        else:
+            raise ValueError(f"Unknown method: {method}")
+
+        return r2_mean_all, r2_std_all
+
+    def query_r2_percentiles_all_profiles(
+        self,
+        hs: np.ndarray,
+        tp: np.ndarray,
+        wl: np.ndarray,
+        method: str = 'linear'
+    ) -> np.ndarray:
+        """
+        Query raw R2 percentile estimates for ALL profiles at once.
+
+        Returns the full R2data estimates (e.g., 5th/25th/50th/75th/95th percentiles)
+        interpolated to the given forcing conditions.
+
+        Parameters
+        ----------
+        hs, tp, wl : array-like
+            Forcing conditions (same length)
+        method : str
+            Interpolation method: 'linear' or 'nearest'
+
+        Returns
+        -------
+        r2_pct : ndarray, shape [n_times, n_estimates, n_profiles]
+            Percentile estimates for each timestep and profile
+        """
+        hs = np.atleast_1d(hs)
+        tp = np.atleast_1d(tp)
+        wl = np.atleast_1d(wl)
+        n_points = len(hs)
+        n_estimates = self.r2_data.shape[0]
+        query_points = np.column_stack([hs, tp, wl])
+
+        if method == 'nearest':
+            _, indices = self._kdtree.query(query_points)
+            # r2_data shape: [n_estimates, n_conditions, n_profiles]
+            r2_pct = self.r2_data[:, indices, :]  # [n_estimates, n_times, n_profiles]
+            r2_pct = np.transpose(r2_pct, (1, 0, 2))  # [n_times, n_estimates, n_profiles]
+        elif method == 'linear':
+            r2_pct = np.zeros((n_points, n_estimates, self.n_profiles))
+            for i, qp in enumerate(query_points):
+                distances, indices = self._kdtree.query(qp, k=8)
+                if distances[0] < 1e-10:
+                    r2_pct[i, :, :] = self.r2_data[:, indices[0], :]
+                else:
+                    weights = 1.0 / distances
+                    weights /= weights.sum()
+                    # Weighted sum: [n_estimates, k, n_profiles] weighted by [k]
+                    for e in range(n_estimates):
+                        r2_pct[i, e, :] = weights @ self.r2_data[e, indices, :]
+        else:
+            raise ValueError(f"Unknown method: {method}")
+
+        return r2_pct
+
     def close(self):
         """Close the dataset."""
         self.ds.close()
+
+
+# =============================================================================
+# Profile Matching (Probability-Weighted BEWARE2)
+# =============================================================================
+
+class ProfileMatcher:
+    """
+    Loads MATLAB profile matching probabilities and computes
+    probability-weighted BEWARE2 runup for each transect.
+
+    Each test transect is matched to the 195 BEWARE2 representative reef
+    profiles (CR2) with a probability vector. The runup forecast is a
+    weighted sum over all 195 profiles.
+    """
+
+    def __init__(self, mat_path: str):
+        """
+        Load profile matching results from MATLAB .mat file.
+
+        Parameters
+        ----------
+        mat_path : str
+            Path to Kwaj_v1_Prob_Match.mat containing ProbNS3 structure
+        """
+        import scipy.io
+
+        mat_path = Path(mat_path)
+        if not mat_path.exists():
+            raise FileNotFoundError(f"Profile matching file not found: {mat_path}")
+
+        mat = scipy.io.loadmat(str(mat_path), squeeze_me=False)
+        ProbNS3 = mat['ProbNS3']
+
+        # Extract probability matrix: ProbtoCR2 is a [1x1] cell containing [1 x N] cell array
+        prob_cr2_cells = ProbNS3['ProbtoCR2'][0, 0]
+        n_transects = prob_cr2_cells.shape[1]
+
+        # Build probability matrix [N_transects x 195]
+        self.n_cr2 = prob_cr2_cells[0, 0].flatten().shape[0]
+        self.prob_matrix = np.zeros((n_transects, self.n_cr2))
+        for i in range(n_transects):
+            p = prob_cr2_cells[0, i].flatten()
+            self.prob_matrix[i, :] = p
+
+        # Extract transect profile IDs
+        profid_cells = ProbNS3['profid'][0, 0]
+        self.profids = []
+        for i in range(n_transects):
+            pid = profid_cells[0, i]
+            if hasattr(pid, 'flat'):
+                pid = str(pid.flat[0])
+            else:
+                pid = str(pid)
+            self.profids.append(pid.strip())
+
+        # Build profid -> index mapping
+        self._profid_to_idx = {pid: i for i, pid in enumerate(self.profids)}
+
+        # Extract CR2 representative profile IDs
+        try:
+            self.cr2_rep_prof = ProbNS3['CR2repProf'][0, 0].flatten()
+        except (KeyError, IndexError):
+            self.cr2_rep_prof = np.arange(self.n_cr2)
+
+        # Flag transects with all-NaN probabilities
+        nan_mask = np.all(np.isnan(self.prob_matrix), axis=1)
+        self.valid_mask = ~nan_mask
+        n_valid = self.valid_mask.sum()
+        n_invalid = nan_mask.sum()
+
+        print(f"ProfileMatcher loaded:")
+        print(f"  - {n_transects} transects, {self.n_cr2} CR2 profiles")
+        print(f"  - {n_valid} valid transects, {n_invalid} with all-NaN probabilities")
+        if n_valid > 0:
+            valid_sums = np.nansum(self.prob_matrix[self.valid_mask], axis=1)
+            print(f"  - Probability sums: min={valid_sums.min():.4f}, "
+                  f"max={valid_sums.max():.4f}, mean={valid_sums.mean():.4f}")
+
+    @property
+    def n_transects(self) -> int:
+        return len(self.profids)
+
+    def get_transect_index(self, profid: str) -> Optional[int]:
+        """Map a ProbNS3.profid string to its index in the probability matrix."""
+        return self._profid_to_idx.get(profid, None)
+
+    def db_profile_permutation(self, beware2_db: 'BEWARE2Database') -> np.ndarray:
+        """Map CR2 probability columns onto the BEWARE2 database profile axis.
+
+        ``prob_matrix`` columns follow the MATLAB CR2 group order of
+        ``ProbNS3.ProbtoCR2``; the RRP id of column k is ``CR2repProf[k]``.
+        ``BEWARE2data.nc`` stores its ``nProfiles`` axis string-sorted by
+        ``RRPId`` ('106', '115', ..., '12', ...), so the two orders differ for
+        194 of 195 profiles. Returns ``perm`` with ``perm[k]`` the database
+        column that holds the profile of CR2 column k. Cached per database.
+        """
+        key = tuple(beware2_db.rrp_ids)
+        cache = getattr(self, '_db_perm_cache', None)
+        if cache is None:
+            cache = self._db_perm_cache = {}
+        if key in cache:
+            return cache[key]
+        db_index = {rid: i for i, rid in enumerate(beware2_db.rrp_ids)}
+        perm = np.empty(self.n_cr2, dtype=int)
+        missing = []
+        for k, rep in enumerate(self.cr2_rep_prof):
+            rid = str(int(rep)) if np.issubdtype(np.asarray(rep).dtype, np.number) else str(rep).strip()
+            if rid in db_index:
+                perm[k] = db_index[rid]
+            else:
+                missing.append(rid)
+        if missing:
+            raise ValueError(
+                f"{len(missing)} CR2 representative profiles are not in the BEWARE2 "
+                f"database RRPId list (first: {missing[:5]})"
+            )
+        if len(set(perm.tolist())) != self.n_cr2:
+            raise ValueError("CR2 -> BEWARE2 profile mapping is not one-to-one")
+        cache[key] = perm
+        return perm
+
+    def prob_in_db_order(self, transect_idx: int, beware2_db: 'BEWARE2Database') -> np.ndarray:
+        """Probability vector for one transect, reordered to the database profile axis."""
+        perm = self.db_profile_permutation(beware2_db)
+        prob_cr2 = self.prob_matrix[transect_idx, :]
+        prob_db = np.zeros(beware2_db.n_profiles, dtype=float)
+        prob_db[perm] = np.where(np.isnan(prob_cr2), 0.0, prob_cr2)
+        return prob_db
+
+    def query_runup_weighted(
+        self,
+        hs: np.ndarray,
+        tp: np.ndarray,
+        wl: np.ndarray,
+        transect_idx: int,
+        beware2_db: 'BEWARE2Database',
+        method: str = 'gmind'
+    ) -> dict:
+        """
+        Compute probability-weighted R2 runup for a single transect.
+
+        Parameters
+        ----------
+        hs, tp, wl : array-like
+            Forcing conditions time series
+        transect_idx : int
+            Index into self.prob_matrix for this transect
+        beware2_db : BEWARE2Database
+            The BEWARE2 database instance
+        method : str
+            Condition lookup: 'gmind' (default, Van Dongeren et al. 2024),
+            'nearest' (single nearest), or 'linear' (IDW, legacy).
+
+        Returns
+        -------
+        result : dict with keys:
+            'r2_median' : ndarray [n_times]
+            'r2_q25'    : ndarray [n_times]
+            'r2_q75'    : ndarray [n_times]
+            'r2_low'    : ndarray [n_times]
+            'r2_high'   : ndarray [n_times]
+            'r2_mean'   : ndarray [n_times]
+        """
+        hs = np.atleast_1d(hs)
+        tp = np.atleast_1d(tp)
+        wl = np.atleast_1d(wl)
+        n = len(hs)
+
+        # Probabilities reordered to the database profile axis (NaN -> 0), so
+        # prob[j] and r2_data[..., j] refer to the same representative profile.
+        prob = self.prob_in_db_order(transect_idx, beware2_db)  # [n_profiles]
+        prob_sum = prob.sum()
+
+        nan_result = {
+            'r2_median': np.full(n, np.nan),
+            'r2_q25':    np.full(n, np.nan),
+            'r2_q75':    np.full(n, np.nan),
+            'r2_low':    np.full(n, np.nan),
+            'r2_high':   np.full(n, np.nan),
+            'r2_mean':   np.full(n, np.nan),
+        }
+        if prob_sum < 1e-10:
+            return nan_result
+
+        n_estimates = beware2_db.r2_data.shape[0]  # 5
+        query_points = np.column_stack([hs, tp, wl])
+
+        # Allocate output: [n_times, 5] weighted estimates
+        r2_weighted = np.full((n, n_estimates), np.nan)
+
+        if method == 'nearest':
+            # Find nearest condition index for each timestep
+            _, cond_indices = beware2_db._kdtree.query(query_points)  # [n_times]
+
+            for t in range(n):
+                j = cond_indices[t]
+                r2_slice = beware2_db.r2_data[:, j, :]  # [5, 195]
+                # Probability-weight each estimate across profiles
+                for e in range(n_estimates):
+                    vals = r2_slice[e, :]  # [195]
+                    valid = np.isfinite(vals)
+                    if valid.any():
+                        p_valid = prob * valid.astype(float)
+                        p_sum = p_valid.sum()
+                        if p_sum > 1e-10:
+                            r2_weighted[t, e] = np.nansum(vals * prob) / p_sum
+        elif method == 'linear':
+            # IDW interpolation across conditions
+            for t in range(n):
+                distances, indices = beware2_db._kdtree.query(query_points[t], k=8)
+                if distances[0] < 1e-10:
+                    # Exact match
+                    r2_slice = beware2_db.r2_data[:, indices[0], :]  # [5, 195]
+                    for e in range(n_estimates):
+                        vals = r2_slice[e, :]
+                        valid = np.isfinite(vals)
+                        if valid.any():
+                            p_valid = prob * valid.astype(float)
+                            p_sum = p_valid.sum()
+                            if p_sum > 1e-10:
+                                r2_weighted[t, e] = np.nansum(vals * prob) / p_sum
+                else:
+                    # IDW across nearest conditions
+                    w = 1.0 / distances
+                    w /= w.sum()
+                    for e in range(n_estimates):
+                        # Weighted average across conditions, then across profiles
+                        r2_cond = np.zeros(beware2_db.n_profiles)
+                        valid_mask = np.ones(beware2_db.n_profiles, dtype=bool)
+                        for k_idx, c_idx in enumerate(indices):
+                            vals = beware2_db.r2_data[e, c_idx, :]
+                            nan_prof = np.isnan(vals)
+                            valid_mask &= ~nan_prof
+                            vals_clean = np.where(nan_prof, 0.0, vals)
+                            r2_cond += w[k_idx] * vals_clean
+                        # Now weight across profiles
+                        if valid_mask.any():
+                            p_valid = prob * valid_mask.astype(float)
+                            p_sum = p_valid.sum()
+                            if p_sum > 1e-10:
+                                r2_weighted[t, e] = (r2_cond * prob).sum() / p_sum
+
+        elif method == 'gmind':
+            # GMIND: expand to (corner × estimate × profile) samples so that
+            # profile uncertainty is fully included in the percentile envelope.
+            # Weight per sample: w_corner[k] * prob[j] / n_estimates.
+            r2_low    = np.full(n, np.nan)
+            r2_q25    = np.full(n, np.nan)
+            r2_median = np.full(n, np.nan)
+            r2_q75    = np.full(n, np.nan)
+            r2_high   = np.full(n, np.nan)
+            r2_mean   = np.full(n, np.nan)
+
+            for t in range(n):
+                cond_indices, gmind_weights = beware2_db._find_gmind_neighbors(
+                    query_points[t]
+                )
+                # r2_data[:, cond_indices, :] → [n_estimates, n_corners, n_profiles]
+                r2_corners = beware2_db.r2_data[:, cond_indices, :]
+                r2_corners = r2_corners.transpose(1, 0, 2)  # [n_corners, n_estimates, n_profiles]
+
+                # w[k, e, j] = w_corner[k] * prob[j] / n_estimates
+                # broadcast explicitly to [n_corners, n_estimates, n_profiles]
+                _w_base = gmind_weights[:, None, None] * prob[None, None, :] / n_estimates
+                w = np.broadcast_to(_w_base, r2_corners.shape).copy()
+
+                flat_vals = r2_corners.ravel()
+                flat_w    = w.ravel()
+                finite_mask = np.isfinite(flat_vals)
+                if not finite_mask.any():
+                    continue
+
+                fv = flat_vals[finite_mask]
+                fw = flat_w[finite_mask]
+                fw = fw / fw.sum()
+
+                pcts = _weighted_percentile(fv, fw, [10.0, 25.0, 50.0, 75.0, 90.0])
+                r2_low[t]    = pcts[0]
+                r2_q25[t]    = pcts[1]
+                r2_median[t] = pcts[2]
+                r2_q75[t]    = pcts[3]
+                r2_high[t]   = pcts[4]
+                r2_mean[t]   = np.sum(fv * fw)
+
+            return {
+                'r2_low':    r2_low,
+                'r2_q25':    r2_q25,
+                'r2_median': r2_median,
+                'r2_q75':    r2_q75,
+                'r2_high':   r2_high,
+                'r2_mean':   r2_mean,
+            }
+
+        else:
+            raise ValueError(f"Unknown method '{method}'. Use 'gmind', 'nearest', or 'linear'.")
+
+        # --- 'nearest' and 'linear' result path ---
+        # Sort the n_estimates weighted values per timestep
+        r2_sorted = np.sort(r2_weighted, axis=1)  # [n_times, n_estimates]
+
+        # With 5 values: [0]=min, [1]=Q25, [2]=median, [3]=Q75, [4]=max
+        result = {
+            'r2_low':    r2_sorted[:, 0],
+            'r2_q25':    r2_sorted[:, 1],
+            'r2_median': r2_sorted[:, 2],
+            'r2_q75':    r2_sorted[:, 3],
+            'r2_high':   r2_sorted[:, 4],
+            'r2_mean':   np.nanmean(r2_weighted, axis=1),
+        }
+
+        return result
+
+
+def filter_transects(
+    transects: List[Transect],
+    profile_matcher: ProfileMatcher,
+    mode: str = 'all',
+    step: int = None,
+    ids: List[str] = None
+) -> Tuple[List[Transect], List[int]]:
+    """
+    Filter transects and return corresponding ProfileMatcher indices.
+
+    Parameters
+    ----------
+    transects : list of Transect
+        Full list of transects loaded from shapefile
+    profile_matcher : ProfileMatcher
+        Profile matching instance (for profid mapping)
+    mode : str
+        Filtering mode: 'all', 'every_nth', or 'by_id'
+    step : int, optional
+        Step size for 'every_nth' mode (e.g., 25, 100)
+    ids : list of str, optional
+        Specific transect IDs for 'by_id' mode
+
+    Returns
+    -------
+    filtered_transects : list of Transect
+        Filtered transects
+    prob_indices : list of int
+        Corresponding indices into ProfileMatcher.prob_matrix
+    """
+    # Build mapping from transect ID to ProfileMatcher index
+    # Try exact match first, then try adding 'Kwaj_' prefix
+    def match_transect_to_prob(transect):
+        tid = transect.id
+        idx = profile_matcher.get_transect_index(tid)
+        if idx is not None:
+            return idx
+        # Try with Kwaj_ prefix
+        for prefix in ['Kwaj_', 'kwaj_']:
+            idx = profile_matcher.get_transect_index(f"{prefix}{tid}")
+            if idx is not None:
+                return idx
+        # Try stripping prefix and matching numeric part
+        for profid in profile_matcher.profids:
+            if tid in profid or profid in tid:
+                return profile_matcher.get_transect_index(profid)
+        return None
+
+    # First, find all transects that have a valid match
+    matched = []
+    for t in transects:
+        idx = match_transect_to_prob(t)
+        if idx is not None and profile_matcher.valid_mask[idx]:
+            matched.append((t, idx))
+
+    if not matched:
+        print(f"  WARNING: No transects matched to ProfileMatcher profids")
+        print(f"  Transect IDs sample: {[t.id for t in transects[:5]]}")
+        print(f"  ProfileMatcher profid sample: {profile_matcher.profids[:5]}")
+        return [], []
+
+    print(f"  {len(matched)}/{len(transects)} transects matched to ProfileMatcher")
+
+    # Apply filtering
+    if mode == 'all':
+        filtered = matched
+    elif mode == 'every_nth':
+        if step is None:
+            raise ValueError("step is required for 'every_nth' mode")
+        filtered = matched[::step]
+    elif mode == 'by_id':
+        if ids is None:
+            raise ValueError("ids is required for 'by_id' mode")
+        id_set = set(ids)
+        filtered = [(t, idx) for t, idx in matched
+                     if t.id in id_set
+                     or any(t.id in pid or pid in t.id for pid in id_set)]
+    else:
+        raise ValueError(f"Unknown filter mode: '{mode}'. Use 'all', 'every_nth', or 'by_id'.")
+
+    filtered_transects = [t for t, _ in filtered]
+    prob_indices = [idx for _, idx in filtered]
+
+    print(f"  After filtering (mode='{mode}'): {len(filtered_transects)} transects")
+
+    return filtered_transects, prob_indices
 
 
 # =============================================================================
@@ -1358,16 +1929,130 @@ def create_sample_beware2_database(output_path: str):
 # Visualization and Output Functions
 # =============================================================================
 
+def copy_profile_images(
+    transects: List,
+    profile_image_dir: Path,
+    output_dir: Path,
+    prefix: str = "Kwaj",
+    version: str = "v1"
+):
+    """Copy matched profile images to individual transect output folders.
+
+    Parameters
+    ----------
+    transects : list
+        List of Transect objects
+    profile_image_dir : Path
+        Directory containing profile matching PNGs (e.g., Kwaj_T0880_v1.png)
+    output_dir : Path
+        Root output directory (transect subfolders will be used)
+    prefix : str
+        Filename prefix (default: 'Kwaj')
+    version : str
+        Filename version suffix (default: 'v1')
+    """
+    import shutil
+
+    profile_image_dir = Path(profile_image_dir)
+    n_copied = 0
+    for transect in transects:
+        src = profile_image_dir / f"{prefix}_{transect.id}_{version}.png"
+        dst_dir = output_dir / transect.id
+        dst_dir.mkdir(exist_ok=True)
+        dst = dst_dir / f"profile_match_{transect.id}.png"
+        if src.exists():
+            shutil.copy2(src, dst)
+            n_copied += 1
+        else:
+            print(f"  WARNING: Profile image not found: {src}")
+    print(f"  Copied {n_copied}/{len(transects)} profile images")
+
+
+def create_probability_summary(
+    profile_matcher: 'ProfileMatcher',
+    transect_idx: int,
+    transect_id: str,
+    output_dir: Path,
+    top_n: int = 10
+):
+    """Create a horizontal bar chart showing top matched CR2 profiles with probabilities.
+
+    Parameters
+    ----------
+    profile_matcher : ProfileMatcher
+        Profile matching instance with prob_matrix and cr2_rep_prof
+    transect_idx : int
+        Index into profile_matcher.prob_matrix for this transect
+    transect_id : str
+        Transect ID string (e.g., 'T0880')
+    output_dir : Path
+        Root output directory (saves to transect subfolder)
+    top_n : int
+        Number of top profiles to display (default: 10)
+    """
+    import matplotlib.pyplot as plt
+
+    prob_vector = profile_matcher.prob_matrix[transect_idx, :]
+    cr2_ids = profile_matcher.cr2_rep_prof
+
+    # Replace NaN with 0
+    prob_clean = np.where(np.isnan(prob_vector), 0.0, prob_vector)
+
+    # Sort descending
+    sort_idx = np.argsort(prob_clean)[::-1]
+    top_idx = sort_idx[:top_n]
+    top_probs = prob_clean[top_idx]
+    top_labels = [f"CR2-{int(cr2_ids[i])}" for i in top_idx]
+
+    # Create horizontal bar chart
+    fig, ax = plt.subplots(figsize=(8, 5))
+    y_pos = np.arange(len(top_labels))
+    colors = plt.cm.viridis(top_probs / max(top_probs.max(), 1e-10))
+    ax.barh(y_pos, top_probs, color=colors, edgecolor='black', linewidth=0.5)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(top_labels, fontsize=10)
+    ax.invert_yaxis()
+    ax.set_xlabel('Probability', fontsize=11, fontweight='bold')
+    ax.set_title(f'Transect {transect_id} - Top {top_n} Matched CR2 Profiles',
+                fontsize=12, fontweight='bold')
+    ax.grid(True, alpha=0.3, axis='x')
+
+    # Add probability values as text
+    for i, (prob, label) in enumerate(zip(top_probs, top_labels)):
+        ax.text(prob + 0.005, i, f'{prob:.3f}', va='center', fontsize=9)
+
+    # Add total probability info
+    total_prob = prob_clean.sum()
+    top_prob_sum = top_probs.sum()
+    ax.text(0.98, 0.98, f'Total prob: {total_prob:.3f}\nTop {top_n}: {top_prob_sum:.3f}',
+            transform=ax.transAxes, fontsize=9, va='top', ha='right',
+            bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
+
+    plt.tight_layout()
+
+    transect_dir = output_dir / transect_id
+    transect_dir.mkdir(exist_ok=True)
+    fig_path = transect_dir / f"probability_match_{transect_id}.png"
+    plt.savefig(fig_path, dpi=150, bbox_inches='tight')
+    plt.close()
+
+
 def create_transect_visualizations(
     df: pd.DataFrame,
     spatial_data: 'xr.Dataset',
     snapwave_data: 'xr.Dataset',
     transects: List,
     output_dir: Path,
-    water_level: float = 0.5
+    water_level: float = 0.5,
+    downscaled_wave_data: dict = None,
+    downscale_label: str = 'Downscaled Nearshore',
+    zoom_box: tuple = None,
+    lut_result: dict = None,
+    all_transects: List = None,
+    now_time: 'pd.Timestamp' = None
 ):
     """Create individual forecast plots for each transect.
-    
+
     Parameters
     ----------
     df : pd.DataFrame
@@ -1377,13 +2062,34 @@ def create_transect_visualizations(
     snapwave_data : xr.Dataset
         SnapWave downscaled forecast (nearshore), optional
     transects : list
-        List of Transect objects
+        List of Transect objects (filtered/selected for computation)
     output_dir : Path
         Output directory
     water_level : float
         Water level used in forecast [m above MSL]
+    downscaled_wave_data : dict, optional
+        Pre-extracted downscaled wave data per transect, e.g. from LUT.
+        Format: {transect_id: {'time': ..., 'hs': ..., 'tp': ...}}
+        If provided and snapwave_data is None, this is used for nearshore lines.
+    downscale_label : str
+        Label for the nearshore data line (e.g. 'LUT KDTree Nearshore')
+    zoom_box : tuple, optional
+        Zoom region as (lon_min, lon_max, lat_min, lat_max) for inset overview map.
+        If provided, each transect plot includes a small spatial overview showing
+        wave height at the first timestep and the transect location.
+    lut_result : dict, optional
+        LUT downscaling result from run_lut_downscaling(). Used for the inset map
+        when snapwave_data is not available. Contains 'maps_dict', 'lats', 'lons'.
+    all_transects : list, optional
+        Complete list of ALL transects (unfiltered) for drawing the shoreline polyline
+        on the inset map. If None, uses `transects` instead.
+    now_time : pd.Timestamp, optional
+        Current time used to draw a vertical "Now" marker on all panels.
+        Defaults to pd.Timestamp.utcnow().
     """
     import matplotlib.pyplot as plt
+    if now_time is None:
+        now_time = pd.Timestamp.utcnow()
     
     print("\n" + "="*70)
     print("CREATING INDIVIDUAL TRANSECT VISUALIZATIONS")
@@ -1399,20 +2105,29 @@ def create_transect_visualizations(
         for transect in transects:
             lon_idx = np.argmin(np.abs(spatial_data['lon'].values - transect.longitude))
             lat_idx = np.argmin(np.abs(spatial_data['lat'].values - transect.latitude))
-            
+
             hs_ts = spatial_data['hs'].isel(lon=lon_idx, lat=lat_idx).values.flatten()
             tp_ts = spatial_data['tp'].isel(lon=lon_idx, lat=lat_idx).values.flatten()
             times = spatial_data['time'].values
-            
+
+            # Extract WW3 direction (peak direction dp, or mean direction dir)
+            dir_var = ('dp' if 'dp' in spatial_data.variables
+                       else ('dir' if 'dir' in spatial_data.variables else None))
+            dp_ts = (spatial_data[dir_var].isel(lon=lon_idx, lat=lat_idx).values.flatten()
+                     if dir_var else None)
+
             ww3_transect_data[transect.id] = {
                 'time': times,
                 'hs': hs_ts,
-                'tp': tp_ts
+                'tp': tp_ts,
+                'dir': dp_ts,
             }
     
     # Extract SnapWave downscaled data at transect locations
-    snapwave_transect_data = {}
+    nearshore_transect_data = {}
+    nearshore_label = downscale_label
     if snapwave_data is not None:
+        nearshore_label = 'SnapWave Nearshore'
         try:
             # Find SnapWave variable names
             hs_var = None
@@ -1422,119 +2137,578 @@ def create_transect_visualizations(
                 hs_var = 'Hm0'
             elif 'hs' in snapwave_data.variables:
                 hs_var = 'hs'
-            
+
             tp_var = None
             if 'tp' in snapwave_data.variables:
                 tp_var = 'tp'
             elif 'Tm01' in snapwave_data.variables:
                 tp_var = 'Tm01'
-            
+
             if hs_var and 'mesh2d_node_x' in snapwave_data.variables:
                 x_coords = snapwave_data['mesh2d_node_x'].values
                 y_coords = snapwave_data['mesh2d_node_y'].values
                 times_snap = snapwave_data['time'].values
-                
+
                 for transect in transects:
-                    distances = np.sqrt((x_coords - transect.longitude)**2 + 
+                    distances = np.sqrt((x_coords - transect.longitude)**2 +
                                        (y_coords - transect.latitude)**2)
                     nearest_idx = np.argmin(distances)
-                    
+
                     hs_ts = snapwave_data[hs_var].isel(nmesh2d_node=nearest_idx).values
                     tp_ts = snapwave_data[tp_var].isel(nmesh2d_node=nearest_idx).values if tp_var else None
-                    
-                    snapwave_transect_data[transect.id] = {
+
+                    # Extract wave direction from SnapWave
+                    dir_ts_snap = None
+                    for dv in ['wd', 'dir', 'wave_direction', 'mwd']:
+                        if dv in snapwave_data.variables:
+                            dir_ts_snap = snapwave_data[dv].isel(nmesh2d_node=nearest_idx).values
+                            break
+
+                    nearshore_transect_data[transect.id] = {
                         'time': times_snap,
                         'hs': hs_ts,
-                        'tp': tp_ts
+                        'tp': tp_ts,
+                        'dir': dir_ts_snap,
                     }
         except Exception as e:
             print(f"  WARNING: Could not extract SnapWave data: {e}")
-    
+
+    # Use pre-extracted downscaled data (e.g. from LUT) if no SnapWave data
+    if not nearshore_transect_data and downscaled_wave_data is not None:
+        for t_id_ds, data_ds in downscaled_wave_data.items():
+            nearshore_transect_data[t_id_ds] = {
+                'time': data_ds['time'],
+                'hs': data_ds['hs'],
+                'tp': data_ds.get('tp', None),
+                'dir': data_ds.get('dir', None),
+            }
+        print(f"  Using {nearshore_label} data for transect plots ({len(nearshore_transect_data)} transects)")
+
+    # Direction compass labels for right-axis annotation
+    _DIR_TICKS  = [0, 45, 90, 135, 180, 225, 270, 315, 360]
+    _DIR_LABELS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW', 'N']
+
     # Create individual plots for each transect
     for t_id in transect_ids:
         transect_dir = output_dir / t_id
         transect_dir.mkdir(exist_ok=True)
-        
+
         # Filter data for this transect
         transect_df = df[df['transect_id'] == t_id].copy()
         times = pd.to_datetime(transect_df['time'])
-        
-        # Create figure with 3 subplots
-        fig, axes = plt.subplots(3, 1, figsize=(14, 10), sharex=True)
-        
-        # Panel 1: Wave Height
-        ax1 = axes[0]
-        if t_id in ww3_transect_data:
-            ww3_times = pd.to_datetime(ww3_transect_data[t_id]['time'])
+
+        # Decide whether we have WW3 and nearshore dir data
+        has_ww3      = t_id in ww3_transect_data
+        has_nearshore = t_id in nearshore_transect_data
+        ww3_times = pd.to_datetime(ww3_transect_data[t_id]['time']) if has_ww3 else None
+        ns_times  = pd.to_datetime(nearshore_transect_data[t_id]['time']) if has_nearshore else None
+
+        # ── 4-panel layout ─────────────────────────────────────────────────
+        # height_ratios: Hs (large) | Tp (small) | Dir (small) | TWL (large)
+        # Wider figure to prevent inset map from overlapping timeseries
+        fig = plt.figure(figsize=(26, 10))
+        gs  = fig.add_gridspec(4, 1,
+                               height_ratios=[3, 2, 2, 3],
+                               hspace=0.08,
+                               left=0.05, right=0.72)
+        ax1 = fig.add_subplot(gs[0])          # Hs
+        ax2 = fig.add_subplot(gs[1], sharex=ax1)  # Tp
+        ax3 = fig.add_subplot(gs[2], sharex=ax1)  # Dir
+        ax4 = fig.add_subplot(gs[3], sharex=ax1)  # TWL
+
+        # ── Panel 1: Wave Height ──────────────────────────────────────────
+        if has_ww3:
             ax1.plot(ww3_times, ww3_transect_data[t_id]['hs'],
-                    'b-', linewidth=2, label='WW3 Offshore', marker='o', markersize=4)
-        
-        if t_id in snapwave_transect_data:
-            snap_times = pd.to_datetime(snapwave_transect_data[t_id]['time'])
-            ax1.plot(snap_times, snapwave_transect_data[t_id]['hs'],
-                    'r-', linewidth=2, label='SnapWave Nearshore', marker='s', markersize=4)
-        
+                     'b-', linewidth=2, label='WW3 Offshore', marker='o', markersize=4)
+        if has_nearshore:
+            ax1.plot(ns_times, nearshore_transect_data[t_id]['hs'],
+                     'r-', linewidth=2, label=nearshore_label, marker='s', markersize=4)
         ax1.set_ylabel('Hs [m]', fontsize=11, fontweight='bold')
         ax1.set_title(f'Transect {t_id} - Wave Forecast', fontsize=13, fontweight='bold')
         ax1.legend(loc='best', fontsize=10)
         ax1.grid(True, alpha=0.3)
-        
-        # Panel 2: Wave Period
-        ax2 = axes[1]
-        if t_id in ww3_transect_data:
+        plt.setp(ax1.get_xticklabels(), visible=False)
+
+        # ── Panel 2: Wave Period ──────────────────────────────────────────
+        if has_ww3:
             ax2.plot(ww3_times, ww3_transect_data[t_id]['tp'],
-                    'b-', linewidth=2, label='WW3 Offshore', marker='o', markersize=4)
-        
-        if t_id in snapwave_transect_data and snapwave_transect_data[t_id]['tp'] is not None:
-            snap_times = pd.to_datetime(snapwave_transect_data[t_id]['time'])
-            ax2.plot(snap_times, snapwave_transect_data[t_id]['tp'],
-                    'r-', linewidth=2, label='SnapWave Nearshore', marker='s', markersize=4)
-        
-        ax2.set_ylabel('Tp [s]', fontsize=11, fontweight='bold')
-        ax2.legend(loc='best', fontsize=10)
+                     'b-', linewidth=1.8, label='WW3 Offshore', marker='o', markersize=3)
+        if has_nearshore and nearshore_transect_data[t_id].get('tp') is not None:
+            ax2.plot(ns_times, nearshore_transect_data[t_id]['tp'],
+                     'r-', linewidth=1.8, label=nearshore_label, marker='s', markersize=3)
+        ax2.set_ylabel('Tp [s]', fontsize=10, fontweight='bold')
+        ax2.legend(loc='best', fontsize=9)
         ax2.grid(True, alpha=0.3)
-        
-        # Panel 3: Total Water Level
-        ax3 = axes[2]
+        plt.setp(ax2.get_xticklabels(), visible=False)
+
+        # ── Panel 3: Wave Direction ───────────────────────────────────────
+        ww3_dir  = ww3_transect_data[t_id].get('dir')  if has_ww3      else None
+        ns_dir   = nearshore_transect_data[t_id].get('dir') if has_nearshore else None
+
+        if ww3_dir is not None:
+            ax3.plot(ww3_times, ww3_dir,
+                     'b-', linewidth=1.8, label='WW3 Offshore', marker='o', markersize=3)
+        if ns_dir is not None:
+            ax3.plot(ns_times, ns_dir,
+                     'r-', linewidth=1.8, label=nearshore_label, marker='s', markersize=3)
+
+        ax3.set_ylim(0, 360)
+        ax3.set_yticks([0, 45, 90, 135, 180, 225, 270, 315, 360])
+        ax3.set_yticklabels(['0', '', '90', '', '180', '', '270', '', '360'], fontsize=9)
+        ax3.set_ylabel('Dir [deg]', fontsize=10, fontweight='bold')
+        ax3.grid(True, alpha=0.3)
+        ax3.legend(loc='best', fontsize=9)
+        plt.setp(ax3.get_xticklabels(), visible=False)
+
+        # Right-axis compass labels
+        ax3r = ax3.twinx()
+        ax3r.set_ylim(0, 360)
+        ax3r.set_yticks(_DIR_TICKS)
+        ax3r.set_yticklabels(_DIR_LABELS, fontsize=9, fontweight='bold')
+        ax3r.tick_params(axis='y', length=4)
+
+        # ── Panel 4: Total Water Level ────────────────────────────────────
         swl_values = transect_df['wl'].values
-        r2_mean = transect_df['r2_mean'].values
-        r2_std = transect_df['r2_std'].values
-        
-        twl_mean = swl_values + r2_mean
+        r2_mean    = transect_df['r2_mean'].values
+        r2_std     = transect_df['r2_std'].values
+
+        twl_mean  = swl_values + r2_mean
         twl_upper = swl_values + r2_mean + r2_std
         twl_lower = swl_values + r2_mean - r2_std
-        
-        ax3.fill_between(times, twl_lower, twl_upper,
-                        alpha=0.3, color='purple', label='TWL ±1 Std Dev')
-        ax3.plot(times, twl_mean, color='purple', linewidth=2.5, 
-                label='TWL (SWL + R2%)', marker='o', markersize=5)
-        ax3.plot(times, swl_values, 'g--', linewidth=2, 
-                label='SWL (Tide)', marker='s', markersize=4, alpha=0.7)
-        ax3.axhline(y=0, color='k', linestyle='--', alpha=0.5, linewidth=1, label='MSL')
-        
-        ax3.set_ylabel('Water Level\n[m above MSL]', fontsize=11, fontweight='bold')
-        ax3.set_xlabel('Time', fontsize=11, fontweight='bold')
-        ax3.legend(loc='best', fontsize=10)
-        ax3.grid(True, alpha=0.3)
-        
-        # Add info box
+
+        # Plot R2 uncertainty: sorted 5 BEWARE2 estimates per condition
+        has_envelope = 'r2_low' in transect_df.columns and transect_df['r2_low'].notna().any()
+        if has_envelope:
+            twl_low    = swl_values + transect_df['r2_low'].values
+            twl_q25    = swl_values + transect_df['r2_q25'].values
+            twl_median = swl_values + transect_df['r2_median'].values
+            twl_q75    = swl_values + transect_df['r2_q75'].values
+            twl_high   = swl_values + transect_df['r2_high'].values
+
+            # Fill between Q25-Q75
+            ax4.fill_between(times, twl_q25, twl_q75,
+                             alpha=0.35, color='purple', label='Q25-Q75')
+            # Thin lines for min/max
+            ax4.plot(times, twl_low, color='purple', linewidth=0.8,
+                     linestyle='--', alpha=0.6, label='Min/Max')
+            ax4.plot(times, twl_high, color='purple', linewidth=0.8,
+                     linestyle='--', alpha=0.6)
+            # Solid line for median
+            ax4.plot(times, twl_median, color='purple', linewidth=2.5,
+                     label='TWL median (SWL + R2%)', marker='o', markersize=5)
+        else:
+            ax4.fill_between(times, twl_lower, twl_upper,
+                         alpha=0.3, color='purple', label='TWL \u00b11 Std Dev')
+            ax4.plot(times, twl_mean, color='purple', linewidth=2.5,
+                     label='TWL (SWL + R2%)', marker='o', markersize=5)
+
+        ax4.plot(times, swl_values, 'g--', linewidth=2,
+                 label='SWL (Tide)', marker='s', markersize=4, alpha=0.7)
+        ax4.axhline(y=0, color='k', linestyle='--', alpha=0.5, linewidth=1, label='MSL')
+        ax4.set_ylabel('Water Level\n[m above MSL]', fontsize=11, fontweight='bold')
+        ax4.set_xlabel('Time', fontsize=11, fontweight='bold')
+        ax4.legend(loc='best', fontsize=10)
+        ax4.grid(True, alpha=0.3)
+
+        # ── "Max TWL" marker on all panels ───────────────────────────────
+        peak_twl_series = twl_median if has_envelope else twl_mean
+        t_max_idx = int(np.nanargmax(peak_twl_series))
+        max_time = times.iloc[t_max_idx]
+        for _ax in [ax2, ax3, ax4]:
+            _ax.axvline(max_time, color='black', linewidth=1.5,
+                        linestyle='--', zorder=5, label='_nolegend_')
+        ax1.axvline(max_time, color='black', linewidth=1.5,
+                    linestyle='--', zorder=5, label='Max TWL')
+        ax1.legend(loc='best', fontsize=10)
+        ax1.text(max_time, ax1.get_ylim()[1], 'Max',
+                 ha='center', va='bottom', fontsize=9,
+                 color='black', fontweight='bold')
+
+        # Rotate x-tick labels
+        plt.setp(ax4.get_xticklabels(), rotation=15, ha='right', fontsize=9)
+
+        # Info box
         transect_obj = next(t for t in transects if t.id == t_id)
-        info_text = (f"Location: {transect_obj.longitude:.4f}°E, {transect_obj.latitude:.4f}°N\n"
-                    f"Forecast Period: {times.min().strftime('%Y-%m-%d %H:%M')} to "
-                    f"{times.max().strftime('%Y-%m-%d %H:%M')}\n"
-                    f"TWL Range: {twl_mean.min():.2f} - {twl_mean.max():.2f} m")
-        
+        info_text = (f"Location: {transect_obj.longitude:.4f}\u00b0E, {transect_obj.latitude:.4f}\u00b0N\n"
+                     f"Forecast Period: {times.min().strftime('%Y-%m-%d %H:%M')} to "
+                     f"{times.max().strftime('%Y-%m-%d %H:%M')}\n"
+                     f"TWL Range: {np.nanmin(twl_mean):.2f} - {np.nanmax(twl_mean):.2f} m")
         fig.text(0.99, 0.01, info_text, ha='right', va='bottom', fontsize=9,
-                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
-        
-        plt.tight_layout()
-        
-        # Save figure
+                 bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
+
+        # ── Inset overview map ────────────────────────────────────────────
+        if zoom_box is not None and spatial_data is not None:
+            zoom_lon_min, zoom_lon_max, zoom_lat_min, zoom_lat_max = zoom_box
+            # Position inset map in the right margin area (outside the gridspec)
+            ax_inset = fig.add_axes([0.75, 0.38, 0.22, 0.55])
+
+            # Plot wave height at first timestep
+            hs_t0 = spatial_data['hs'].isel(time=0).squeeze()
+            lon_vals = spatial_data['lon'].values
+            lat_vals = spatial_data['lat'].values
+            lon_grid, lat_grid = np.meshgrid(lon_vals, lat_vals)
+
+            # Try downscaled data first for better nearshore resolution
+            used_downscaled_inset = False
+            inset_mappable = None
+
+            # Try SnapWave (unstructured mesh)
+            if snapwave_data is not None and 'mesh2d_node_x' in snapwave_data.variables:
+                try:
+                    from matplotlib.tri import Triangulation
+                    hs_var_inset = None
+                    for vn in ['hm0', 'Hm0', 'hs']:
+                        if vn in snapwave_data.variables:
+                            hs_var_inset = vn
+                            break
+                    if hs_var_inset:
+                        hs_snap_t0 = snapwave_data[hs_var_inset].isel(time=0).values
+                        hs_snap_t0 = np.nan_to_num(hs_snap_t0, nan=0.0)
+                        x_c = snapwave_data['mesh2d_node_x'].values
+                        y_c = snapwave_data['mesh2d_node_y'].values
+                        if 'mesh2d_face_nodes' in snapwave_data.variables:
+                            face_nodes = snapwave_data['mesh2d_face_nodes'].values
+                            face_nodes = np.nan_to_num(face_nodes, nan=-1).astype(int)
+                            valid_indices = face_nodes[face_nodes >= 0]
+                            if len(valid_indices) > 0 and valid_indices.min() == 1:
+                                face_nodes = face_nodes - 1
+                            triangles = []
+                            for face in face_nodes:
+                                valid = face[(face >= 0) & (face < len(x_c))]
+                                if len(valid) == 3:
+                                    triangles.append(valid)
+                                elif len(valid) == 4:
+                                    triangles.append([valid[0], valid[1], valid[2]])
+                                    triangles.append([valid[0], valid[2], valid[3]])
+                            if triangles:
+                                triang_inset = Triangulation(x_c, y_c, np.array(triangles))
+                                hs_levels_inset = np.arange(0, 3.25, 0.25)
+                                inset_mappable = ax_inset.tricontourf(
+                                    triang_inset, hs_snap_t0, levels=hs_levels_inset,
+                                    cmap='viridis', vmin=0, vmax=3.0, extend='max')
+                                used_downscaled_inset = True
+                except Exception:
+                    pass
+
+            # Try LUT (curvilinear or regular grid)
+            if not used_downscaled_inset and lut_result is not None:
+                try:
+                    lut_hs = lut_result['maps_dict']['hs']
+                    lut_lats = lut_result['lats']
+                    lut_lons = lut_result['lons']
+                    hs_lut_t0 = lut_hs[0]  # first timestep
+
+                    if lut_lats.ndim == 2:
+                        inset_mappable = ax_inset.pcolormesh(
+                            lut_lons, lut_lats, hs_lut_t0,
+                            shading='auto', cmap='viridis', vmin=0, vmax=3.0)
+                    else:
+                        lut_lon_grid, lut_lat_grid = np.meshgrid(lut_lons, lut_lats)
+                        inset_mappable = ax_inset.pcolormesh(
+                            lut_lon_grid, lut_lat_grid, hs_lut_t0,
+                            shading='auto', cmap='viridis', vmin=0, vmax=3.0)
+                    used_downscaled_inset = True
+                except Exception:
+                    pass
+
+            if not used_downscaled_inset:
+                inset_mappable = ax_inset.pcolormesh(
+                    lon_grid, lat_grid, hs_t0.values,
+                    shading='auto', cmap='viridis', vmin=0, vmax=3.0)
+
+            # Plot transect polyline using ALL transects to indicate shoreline
+            polyline_transects = all_transects if all_transects is not None else transects
+            all_t_lons = [t.longitude for t in polyline_transects]
+            all_t_lats = [t.latitude for t in polyline_transects]
+            ax_inset.plot(all_t_lons, all_t_lats, '-', color='white', linewidth=1.5,
+                         alpha=0.8, zorder=4, label='Transect shoreline')
+
+            # Plot all transect locations as small dots
+            ax_inset.plot(all_t_lons, all_t_lats, 'w.', markersize=3, zorder=5)
+
+            # Highlight current transect with red circle
+            ax_inset.plot(transect_obj.longitude, transect_obj.latitude,
+                         'ro', markersize=8, markerfacecolor='none', markeredgewidth=2, zorder=6)
+            ax_inset.plot(transect_obj.longitude, transect_obj.latitude,
+                         'r^', markersize=6, markeredgecolor='white', markeredgewidth=0.5, zorder=7)
+
+            ax_inset.set_xlim(zoom_lon_min, zoom_lon_max)
+            ax_inset.set_ylim(zoom_lat_min, zoom_lat_max)
+            ax_inset.set_aspect('equal', adjustable='box')
+            ax_inset.tick_params(labelsize=7)
+            inset_label = 'Downscaled' if used_downscaled_inset else 'WW3 Offshore'
+            ax_inset.set_title(f'{inset_label} Hs at {times.min().strftime("%Y-%m-%d %H:%M")}',
+                              fontsize=8, fontweight='bold')
+
+            # Add colorbar below the inset map
+            if inset_mappable is not None:
+                cbar_ax = fig.add_axes([0.75, 0.33, 0.22, 0.02])
+                cbar = fig.colorbar(inset_mappable, cax=cbar_ax, orientation='horizontal')
+                cbar.set_label('Hs [m]', fontsize=8)
+                cbar.ax.tick_params(labelsize=7)
+
+        # Save
         fig_path = transect_dir / f"{t_id}_forecast.png"
         plt.savefig(fig_path, dpi=150, bbox_inches='tight')
         plt.close()
-    
+
     print(f"  All {n_transects} transect plots saved to individual folders")
+
+
+def create_twl_histogram(
+    df: pd.DataFrame,
+    transects: List,
+    output_dir: Path,
+    now_time: 'pd.Timestamp' = None,
+    beware2_db: 'BEWARE2Database' = None,
+    profile_matcher: 'ProfileMatcher' = None,
+    transect_prob_indices: dict = None,
+    transect_colors: dict = None,
+    prob_threshold: float = 1e-3,
+):
+    """
+    Create a TWL probability histogram at the time of peak water level for each transect.
+
+    When beware2_db, profile_matcher, and transect_prob_indices are all provided, recomputes
+    the full GMIND distribution at the peak timestep (8 corners × 5 estimates = up to 40
+    weighted samples) for a proper weighted histogram. Falls back to a 4-bar quantile
+    approximation from stored percentile columns when these objects are not available.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Runup forecast results (output of the main forecast loop).
+    transects : list
+        List of Transect objects (for location info in titles).
+    output_dir : Path
+        Root output directory — one subfolder per transect is created.
+    now_time : pd.Timestamp, optional
+        Forecast issue time shown in the plot subtitle. Defaults to pd.Timestamp.utcnow().
+    beware2_db : BEWARE2Database, optional
+        BEWARE2 database instance — enables full GMIND distribution at peak.
+    profile_matcher : ProfileMatcher, optional
+        Profile matcher instance — needed for profile probability weighting.
+    transect_prob_indices : dict, optional
+        Mapping {transect_id: prob_matrix_row_index} for each transect.
+    """
+    import matplotlib.pyplot as plt
+    import matplotlib.colors as mcolors
+
+    if now_time is None:
+        now_time = pd.Timestamp.utcnow()
+
+    # Qualitative palette: green, orange, purple, blue, red, brown, pink, grey, olive, cyan
+    _palette = ['#2ca02c', '#ff7f0e', '#9467bd', '#1f77b4', '#d62728',
+                '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf']
+    if transect_colors is None:
+        transect_colors = {
+            t.id: _palette[i % len(_palette)]
+            for i, t in enumerate(transects)
+        }
+
+    def _tint(hex_color: str, t: float):
+        """Blend hex_color toward white; t=1 → full color, t=0 → white."""
+        r, g, b = mcolors.to_rgb(hex_color)
+        return (r * t + (1 - t), g * t + (1 - t), b * t + (1 - t))
+
+    use_gmind = (beware2_db is not None
+                 and profile_matcher is not None
+                 and transect_prob_indices is not None)
+
+    transect_ids = df['transect_id'].unique()
+    has_envelope = ('r2_low' in df.columns and df['r2_low'].notna().any())
+
+    for t_id in transect_ids:
+        transect_dir = output_dir / t_id
+        transect_dir.mkdir(exist_ok=True)
+
+        tdf = df[df['transect_id'] == t_id].copy()
+        swl = tdf['wl'].values
+        r2_mean = tdf['r2_mean'].values
+
+        if has_envelope and tdf['r2_low'].notna().any():
+            twl_median = swl + tdf['r2_median'].values
+            twl_mean   = swl + r2_mean
+        else:
+            twl_mean   = swl + r2_mean
+            twl_median = twl_mean
+
+        t_star = int(np.nanargmax(twl_median))
+        peak_time = pd.to_datetime(tdf['time'].values[t_star])
+        wl_peak = swl[t_star]
+
+        # ── Attempt full GMIND distribution at the peak timestep ─────────
+        raw_twl = None
+        raw_weights = None
+        prof_twl = None     # {profile_index: array of TWL values}
+        prof_w = None       # {profile_index: normalized weights}
+        prof_labels = None  # [(j, name, probability), ...] sorted by prob desc
+
+        if use_gmind and t_id in transect_prob_indices:
+            hs_peak = tdf['hs'].values[t_star]
+            tp_peak = tdf['tp'].values[t_star]
+
+            if np.isfinite(hs_peak) and np.isfinite(tp_peak) and hs_peak > 0:
+                prob_idx = transect_prob_indices[t_id]
+                prob = profile_matcher.prob_matrix[prob_idx, :]
+                prob = np.where(np.isnan(prob), 0.0, prob)
+                # j indexes CR2 columns (for labels); db_perm[j] is the matching
+                # BEWARE2 database column for R2 values.
+                db_perm = profile_matcher.db_profile_permutation(beware2_db)
+
+                if prob.sum() > 1e-10:
+                    cond_indices, gmind_weights = beware2_db._find_gmind_neighbors(
+                        np.array([hs_peak, tp_peak, wl_peak])
+                    )
+                    n_estimates = beware2_db.r2_data.shape[0]
+
+                    # Profiles above threshold, sorted highest probability first
+                    active_j = np.where(prob >= prob_threshold)[0]
+                    active_j = active_j[np.argsort(prob[active_j])[::-1]]
+
+                    _twl_all, _w_all = [], []
+                    _twl_by_j: dict = {j: [] for j in active_j}
+                    _w_by_j:   dict = {j: [] for j in active_j}
+
+                    for c_idx, w_k in zip(cond_indices, gmind_weights):
+                        if w_k < 1e-12:
+                            continue
+                        for e in range(n_estimates):
+                            for j in active_j:
+                                val = beware2_db.r2_data[e, c_idx, db_perm[j]]
+                                if not np.isfinite(val):
+                                    continue
+                                w = w_k / n_estimates * prob[j]
+                                _twl_by_j[j].append(wl_peak + val)
+                                _w_by_j[j].append(w)
+                                _twl_all.append(wl_peak + val)
+                                _w_all.append(w)
+
+                    if len(_twl_all) >= 2:
+                        w_total = sum(_w_all)
+                        raw_twl = np.array(_twl_all)
+                        raw_weights = np.array(_w_all) / w_total
+
+                        prof_twl = {}
+                        prof_w = {}
+                        for j in active_j:
+                            if _twl_by_j[j]:
+                                prof_twl[j] = np.array(_twl_by_j[j])
+                                prof_w[j]   = np.array(_w_by_j[j]) / w_total
+
+                        prof_labels = [
+                            (j, f"CR2-{int(profile_matcher.cr2_rep_prof[j])}", float(prob[j]))
+                            for j in active_j
+                            if j in prof_twl
+                        ]
+
+        bar_color = transect_colors.get(t_id, '#5050bb')
+        fig, ax = plt.subplots(figsize=(7, 5))
+
+        if raw_twl is not None and prof_twl is not None:
+            # ── Stacked histogram by CR2 profile ─────────────────────────
+            _prof_palette = ['#2ca02c', '#ff7f0e', '#9467bd', '#1f77b4', '#d62728',
+                             '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf']
+            prof_color_map = {
+                j: _prof_palette[i % len(_prof_palette)]
+                for i, (j, _name, _p) in enumerate(prof_labels)
+            }
+
+            n_bins = min(max(len(np.unique(raw_twl.round(3))), 5), 15)
+            _, bin_edges = np.histogram(raw_twl, bins=n_bins, weights=raw_weights)
+            bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+            bin_widths = np.diff(bin_edges)
+            bottom = np.zeros(len(bin_centers))
+
+            for j, name, p_j in prof_labels:
+                counts_j, _ = np.histogram(prof_twl[j], bins=bin_edges, weights=prof_w[j])
+                density_j = counts_j / bin_widths
+                ax.bar(bin_centers, density_j, width=bin_widths * 0.92,
+                       bottom=bottom, color=prof_color_map[j], edgecolor='white',
+                       linewidth=0.5, align='center', zorder=2,
+                       label=f'{name}  (p={p_j:.3f})')
+                bottom += density_j
+
+            expected_twl = float(np.sum(raw_twl * raw_weights))
+            order = np.argsort(raw_twl)
+            cum_w = np.cumsum(raw_weights[order])
+            median_twl = float(raw_twl[order[np.searchsorted(cum_w, 0.5)]])
+
+            ax.axvline(expected_twl, color='black', linewidth=2.5, linestyle='--',
+                       zorder=4, label=f'Expected value = {expected_twl:.2f} m')
+            ax.axvline(median_twl,   color='#c00000', linewidth=2.0, linestyle='-',
+                       zorder=4, label=f'Median = {median_twl:.2f} m')
+
+            x_lo = bin_edges[0]  - 0.05 * (bin_edges[-1] - bin_edges[0])
+            x_hi = bin_edges[-1] + 0.15 * (bin_edges[-1] - bin_edges[0])
+            ax.set_xlim(x_lo, x_hi)
+            ax.legend(fontsize=9, loc='upper right')
+
+        else:
+            # ── Fallback: 4-bar quantile approximation ────────────────────
+            import matplotlib.patches as mpatches
+
+            if has_envelope and tdf['r2_low'].notna().any():
+                twl_low  = wl_peak + tdf['r2_low'].values[t_star]
+                twl_q25  = wl_peak + tdf['r2_q25'].values[t_star]
+                twl_q75  = wl_peak + tdf['r2_q75'].values[t_star]
+                twl_high = wl_peak + tdf['r2_high'].values[t_star]
+            else:
+                r2_std   = tdf['r2_std'].values[t_star]
+                twl_low  = twl_mean[t_star] - 2 * r2_std
+                twl_q25  = twl_mean[t_star] - r2_std
+                twl_q75  = twl_mean[t_star] + r2_std
+                twl_high = twl_mean[t_star] + 2 * r2_std
+
+            edges   = [twl_low, twl_q25, twl_median[t_star], twl_q75, twl_high]
+            masses  = [0.15, 0.25, 0.25, 0.15]
+            colors  = [_tint(bar_color, t) for t in (0.35, 0.65, 1.0, 0.65)]
+            max_density = 0.0
+            for i in range(4):
+                lo, hi = edges[i], edges[i + 1]
+                width = hi - lo
+                if width > 1e-4:
+                    density = masses[i] / width
+                    max_density = max(max_density, density)
+                    ax.bar((lo + hi) / 2, density, width=width,
+                           color=colors[i], edgecolor='white', linewidth=0.8,
+                           align='center', zorder=2)
+
+            ax.axvline(twl_mean[t_star],    color='black',  linewidth=2.5, linestyle='--',
+                       zorder=4, label=f'Expected value = {twl_mean[t_star]:.2f} m')
+            ax.axvline(twl_median[t_star],  color='#c00000', linewidth=2.0, linestyle='-',
+                       zorder=4, label=f'Median = {twl_median[t_star]:.2f} m')
+
+            patches = [mpatches.Patch(color=c, label=l) for c, l in zip(
+                colors, ['10–25th pct (15%)', '25–50th pct (25%)',
+                         '50–75th pct (25%)', '75–90th pct (15%)'])]
+            handles, _ = ax.get_legend_handles_labels()
+            ax.legend(handles=handles + patches, fontsize=9, loc='upper right')
+
+            y_text = max_density * 0.95 if max_density > 0 else 0.01
+            for val, lbl in zip(edges, ['10th', '25th', '50th', '75th', '90th']):
+                ax.axvline(val, color='grey', linewidth=0.8, linestyle=':', alpha=0.7, zorder=3)
+                ax.text(val, y_text, lbl, ha='center', va='top', fontsize=8, color='dimgrey')
+
+            span = twl_high - twl_low
+            ax.set_xlim(twl_low - 0.05 * span, twl_high + 0.15 * span)
+
+        ax.set_xlabel('Total Water Level [m above MSL]', fontsize=11, fontweight='bold')
+        ax.set_ylabel('Probability density [m⁻¹]', fontsize=11, fontweight='bold')
+        ax.set_title(
+            f'Transect {t_id} — TWL probability at peak\n'
+            f'Peak time: {peak_time.strftime("%Y-%m-%d %H:%M UTC")}  |  '
+            f'Forecast issued: {now_time.strftime("%Y-%m-%d %H:%M UTC")}',
+            fontsize=11, fontweight='bold'
+        )
+        ax.grid(True, alpha=0.3, axis='y')
+        ax.set_ylim(bottom=0)
+        plt.tight_layout()
+        fig_path = transect_dir / f"{t_id}_twl_histogram.png"
+        plt.savefig(fig_path, dpi=150, bbox_inches='tight')
+        plt.close()
+
+    print(f"  TWL histograms saved for {len(transect_ids)} transects")
 
 
 def create_spatial_plots(
@@ -1721,7 +2895,7 @@ def create_comparison_plots(
     # Use fixed color scale for all plots
     hs_vmin = 0.0
     hs_vmax = 3.0
-    hs_levels = np.arange(hs_vmin, hs_vmax + 0.5, 0.5)  # 0, 0.5, 1.0, ..., 5.0
+    hs_levels = np.arange(hs_vmin, hs_vmax + 0.25, 0.25)  # 0, 0.25, 0.50, ..., 3.0
     
     print(f'  Using fixed color scale: Hs range [{hs_vmin:.2f}, {hs_vmax:.2f}] m in {len(hs_levels)} levels')
     
@@ -1874,6 +3048,7 @@ def create_comparison_plots(
             cbar_ax = fig.add_axes([0.92, 0.15, 0.02, 0.7])  # [left, bottom, width, height]
             cbar = fig.colorbar(sc, cax=cbar_ax, orientation='vertical')
             cbar.set_label('Hs [m]', fontsize=11, fontweight='bold')
+            cbar.set_ticks(np.arange(hs_vmin, hs_vmax + 0.25, 0.25))
         else:
             ax2.text(0.5, 0.5, 'SnapWave data\nnot available',
                     ha='center', va='center', transform=ax2.transAxes,
@@ -1894,7 +3069,7 @@ def create_comparison_plots(
 
         plt.tight_layout(rect=[0, 0, 0.90, 0.96])  # Leave space on right for colorbar
 
-        fig_path = comparison_dir / f"comparison_{time_filename}.png"
+        fig_path = comparison_dir / f"overview_{time_filename}.png"
         plt.savefig(fig_path, dpi=150, bbox_inches='tight')
         plt.close()
 
@@ -1967,6 +3142,7 @@ def create_comparison_plots(
                 cbar_ax_z = fig_zoom.add_axes([0.92, 0.15, 0.02, 0.7])
                 cbar_z = fig_zoom.colorbar(sc_z, cax=cbar_ax_z, orientation='vertical')
                 cbar_z.set_label('Hs [m]', fontsize=11, fontweight='bold')
+                cbar_z.set_ticks(np.arange(hs_vmin, hs_vmax + 0.25, 0.25))
             else:
                 ax2z.text(0.5, 0.5, 'SnapWave data\nnot available',
                         ha='center', va='center', transform=ax2z.transAxes,
@@ -1996,7 +3172,7 @@ def create_comparison_plots(
             
             plt.tight_layout(rect=[0, 0, 0.90, 0.96])
             
-            fig_path_zoom = comparison_dir / f"comparison_{time_filename}_zoomed.png"
+            fig_path_zoom = comparison_dir / f"zoomed_{time_filename}.png"
             plt.savefig(fig_path_zoom, dpi=150, bbox_inches='tight')
             plt.close()
             
