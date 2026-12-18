@@ -1,0 +1,140 @@
+{
+  "schema_version": 2,
+  "created_by": "build_v2_config.py",
+  "supersedes": "fnmoc_joint_correction_config.json (v1)",
+  "method": "FNMOC-only bulk wave correction, selected per parameter on blocked out-of-sample error AND distribution fidelity",
+  "calibration_target": "Wave Glider Deployment 1",
+  "scope": {
+    "zone": "Offshore-North",
+    "deep_water_mask": 1,
+    "n": 2310
+  },
+  "window": [
+    "2025-12-09 04:00:00",
+    "2026-04-05 19:00:00"
+  ],
+  "required_fnmoc_fields": [
+    "fnmoc_Hs",
+    "fnmoc_Tp",
+    "fnmoc_dir_peak"
+  ],
+  "direction_convention": "degrees from north, coming-from; wrapped to [0, 360)",
+  "support_envelope": {
+    "fnmoc_Hs": {
+      "min": 1.75600004196167,
+      "max": 3.498000144958496,
+      "clamp_low": 1.789440109729767,
+      "clamp_high": 3.3725600910186744
+    },
+    "fnmoc_Tp": {
+      "min": 7.936507808858788,
+      "max": 18.1818170488374,
+      "clamp_low": 8.196720718792879,
+      "clamp_high": 16.393441437585757
+    }
+  },
+  "extrapolation_policy": "Predictors are clamped to clamp_low/clamp_high before the direction head is evaluated, so the correction saturates rather than extrapolating. Rows whose inputs fell outside the envelope are flagged in the output.",
+  "corrections": {
+    "Hs": {
+      "form": "constant_offset",
+      "equation": "Hs_corrected = clip(Hs_fnmoc - offset, 0, 10)",
+      "offset_m": 0.5382321320170684,
+      "rationale": "all candidates tie on RMSE; the constant offset keeps dispersion (0.963) and top-decile skill (0.247 m) and has no slope to extrapolate beyond fnmoc_Hs = 3.50 m",
+      "blocked_oos": {
+        "bias": -0.0012,
+        "rmse": 0.212,
+        "std_ratio": 0.9632,
+        "high10_rmse": 0.2471
+      },
+      "bounds": [
+        0.0,
+        10.0
+      ]
+    },
+    "Tp": {
+      "form": "identity",
+      "equation": "Tp_corrected = Tp_fnmoc",
+      "uncorrected_bias_s": 0.3107999735531331,
+      "rationale": "every candidate that lowers RMSE does so by shrinking variance; raw Tp has the best top-decile skill (1.54 s) of any candidate, and shortening long-period swell would bias reef runup low",
+      "blocked_oos": {
+        "bias": 0.3108,
+        "rmse": 2.1164,
+        "std_ratio": 0.8791,
+        "high10_rmse": 1.5406
+      },
+      "bounds": [
+        1.0,
+        30.0
+      ]
+    },
+    "Direction": {
+      "form": "joint_linear_rotation",
+      "equation": "z = (phi(Hs,Tp,Dp) - mean) / scale ; u = a_c + b_c.z ; v = a_s + b_s.z ; Dp_corrected = (Dp + atan2(v, u)) mod 360",
+      "features": [
+        "log_Hs",
+        "log_Tp",
+        "sin_Dp",
+        "cos_Dp"
+      ],
+      "heads": {
+        "cos_direction_delta": {
+          "alpha": 0.1,
+          "mean": [
+            0.8970429300460423,
+            2.4480724902002327,
+            0.2796791375507556,
+            0.8263594843023803
+          ],
+          "scale": [
+            0.14810732667744633,
+            0.18142488399426102,
+            0.4435722471742806,
+            0.2053125526097862
+          ],
+          "intercept": 0.8960236629811784,
+          "coefficients": [
+            0.013987293676730359,
+            -0.002455731300828219,
+            0.1453364709817221,
+            0.11230700714682718
+          ]
+        },
+        "sin_direction_delta": {
+          "alpha": 0.1,
+          "mean": [
+            0.8970429300460423,
+            2.4480724902002327,
+            0.2796791375507556,
+            0.8263594843023803
+          ],
+          "scale": [
+            0.14810732667744633,
+            0.18142488399426102,
+            0.4435722471742806,
+            0.2053125526097862
+          ],
+          "intercept": 0.10964725973900405,
+          "coefficients": [
+            -0.011173802679111769,
+            -0.022403697128255764,
+            -0.2424738902519895,
+            0.07327321992540127
+          ]
+        }
+      },
+      "rationale": "the only parameter where the joint structure beats a constant: 26.7 -> 18.6 deg RMSE, >30 deg hours 20% -> 10%",
+      "blocked_oos": {
+        "bias": 0.1678,
+        "rmse": 18.6022,
+        "gt30_fraction": 0.1,
+        "gt45_fraction": 0.0377
+      },
+      "clamp_features_to_support": true
+    }
+  },
+  "applicability": {
+    "warning": "Calibrated on 2310 Offshore-North deep-water hours near Roi-Namur, Dec 2025 - Apr 2026, over fnmoc_Hs 1.76-3.50 m. Storm sea states above that band are NOT calibrated. The Hs correction is a constant offset so it degrades gracefully; the direction head saturates at the envelope edge.",
+    "requires_true_peak_period": true,
+    "rejects": "FNMOC files whose period field is T01 rather than a spectral Tp"
+  }
+}

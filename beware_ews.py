@@ -21,6 +21,8 @@ from datetime import datetime, timedelta
 import geopandas as gpd
 from pathlib import Path
 import warnings
+from beach_slope import (BeachSlopeComponents, exact_slope_factor,
+                         interpolated_slope_factor)
 
 
 # =============================================================================
@@ -695,7 +697,8 @@ class BEWARE2Database:
     Reference: Pearson et al. (2017), NHESS
     """
     
-    def __init__(self, nc_path: str):
+    def __init__(self, nc_path: str, *, beach_slope: float = 0.10,
+                 slope_method: str = 'interpolated', slope_components=None):
         """
         Load BEWARE2 database.
         
@@ -710,7 +713,41 @@ class BEWARE2Database:
         
         self.ds = xr.open_dataset(nc_path)
         self._load_metadata()
+        self.set_beach_slope(beach_slope, method=slope_method,
+                             components=slope_components)
+
+    def set_beach_slope(self, slope: float, *, method: str = 'interpolated',
+                       components=None):
+        """Apply slope correction before all condition/profile aggregation.
+
+        method='exact' evaluates published equations 9--10 using explicitly
+        supplied reference-slope components (BeachSlopeComponents or NetCDF path).
+        method='interpolated' approximates using stored R2BsMod factors.
+        Repeated calls always start from the database baseline, never accumulate.
+        External modifications to r2_data must be reapplied after this call.
+        """
+        if method not in ('exact', 'interpolated'):
+            raise ValueError("slope method must be 'exact' or 'interpolated'")
+        if method == 'interpolated' and components is not None:
+            raise ValueError('Components are only used by the exact slope method')
+        shape = self.ds['R2data'].shape
+        if method == 'exact':
+            if isinstance(components, (str, Path)):
+                components = BeachSlopeComponents.from_netcdf(components, self.ds)
+            factor = exact_slope_factor(slope, components, shape)
+        else:
+            factor = interpolated_slope_factor(slope, self.ds, shape)
+        self.r2_data = np.asarray(self.ds['R2data'].values) * factor
+        self.beach_slope = float(slope)
+        self.slope_correction_metadata = {
+            'beach_slope': self.beach_slope, 'reference_beach_slope': 0.10,
+            'method': method, 'approximate': method == 'interpolated' and self.beach_slope != 0.10,
+            'source': 'McCall et al. 2024 equations 9--10' if method == 'exact' else 'piecewise linear R2BsMod factors plus unit baseline',
+            'factor_min': float(np.nanmin(factor)), 'factor_max': float(np.nanmax(factor)),
+            'excluded_condition_profile_estimates': int(np.sum(~np.isfinite(factor))),
+        }
         self._build_interpolator()
+        return self.slope_correction_metadata.copy()
         
     def _load_metadata(self):
         """Extract key metadata from database."""
@@ -1335,7 +1372,10 @@ class ProfileMatcher:
 
                 fv = flat_vals[finite_mask]
                 fw = flat_w[finite_mask]
-                fw = fw / fw.sum()
+                weight_sum = fw.sum()
+                if not np.isfinite(weight_sum) or weight_sum <= 0:
+                    continue
+                fw = fw / weight_sum
 
                 pcts = _weighted_percentile(fv, fw, [10.0, 25.0, 50.0, 75.0, 90.0])
                 r2_low[t]    = pcts[0]

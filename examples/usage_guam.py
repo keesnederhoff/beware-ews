@@ -27,7 +27,7 @@ from beware_ews import (
     get_guam_constituents
 )
 
-def get_output_directory(area_name: str = "guam", base_dir: str = r"m:\ews_roi_namur\04_model_runs") -> Path:
+def get_output_directory(area_name: str = "guam", base_dir: str = r"m:\ews_roi_namur\04_flooding_BEWARE\04_model_runs") -> Path:
     """Create timestamped output directory for forecasts.
     
     Parameters
@@ -78,8 +78,8 @@ def main():
     
     # Guam file paths
     beware2_path = r"m:\ews_roi_namur\01_data\BEWARE2data.nc"
-    transects_shp = r'm:\ews_roi_namur\03_model_setup\input\guam_transects.shp'
-    snapwave_template = Path(r"m:\ews_roi_namur\03_model_setup\snapwave\02_guam")
+    transects_shp = r'm:\ews_roi_namur\04_flooding_BEWARE\03_model_setup\input\guam_transects.shp'
+    snapwave_template = Path(r"m:\ews_roi_namur\03_waves_snapwave\03_model_setup\snapwave\02_guam")
     snapwave_exe = r"d:\Git\SnapWave\SnapWave\x64\Release\snapwave.exe"
     
     # Forecast configuration
@@ -89,6 +89,7 @@ def main():
     COARSENING_FACTOR = 3  # 3-hourly for SnapWave (from hourly WW3)
     USE_TIDAL_PREDICTION = True  # Use tidal constituents for water level
     CONSTANT_WATER_LEVEL = 0.5   # Fallback if not using tidal prediction (m above MSL)
+    MIN_EXTRACTION_DEPTH = 50.0  # Minimum water depth [m] for SnapWave extraction
     
     # =================================================================
     # INITIALIZE FORECASTER & LOAD TRANSECTS
@@ -235,7 +236,8 @@ def main():
             transect_wave_data = extract_snapwave_at_transects(
                 snapwave_data=snapwave_data,
                 spatial_data=spatial_data,
-                transects=transects
+                transects=transects,
+                min_depth=MIN_EXTRACTION_DEPTH
             )
             
             for t_id, data in transect_wave_data.items():

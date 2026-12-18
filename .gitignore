@@ -205,3 +205,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# local backup copies (kept on disk, not versioned)
+*.bak*
+*.before_*
+*.pre-*

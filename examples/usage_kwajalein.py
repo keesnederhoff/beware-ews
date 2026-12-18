@@ -22,17 +22,35 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from beware_ews import (
     WaveRunupForecaster,
+    ProfileMatcher,
+    filter_transects,
     create_transect_visualizations,
+    create_twl_histogram,
     create_spatial_plots,
     create_comparison_plots,
+    copy_profile_images,
+    create_probability_summary,
     prepare_snapwave_inputs,
     run_snapwave,
     extract_snapwave_at_transects,
     predict_tide,
     get_kwajalein_constituents
 )
+from wave_lut import (
+    load_lut,
+    extract_ww3_offshore_forcing,
+    run_lut_downscaling,
+    extract_lut_at_transects,
+    save_output_netcdf,
+    create_lut_spatial_plots
+)
 
-def get_output_directory(area_name: str = "kwajalein", base_dir: str = r"m:\ews_roi_namur\04_model_runs\snapwave_realtime") -> Path:
+def get_output_directory(
+    area_name: str = "kwajalein", 
+    base_dir: str = r"m:\ews_roi_namur\04_flooding_BEWARE\04_model_runs\realtime",
+    downscale_method: str = "snapwave",
+    lut_method: str = "linear"
+) -> Path:
     """Create timestamped output directory for forecasts.
     
     Parameters
@@ -41,14 +59,26 @@ def get_output_directory(area_name: str = "kwajalein", base_dir: str = r"m:\ews_
         Name of the area (e.g., 'kwajalein', 'guam')
     base_dir : str
         Base directory for model runs
+    downscale_method : str
+        Downscaling method: 'snapwave' or 'lut'
+    lut_method : str
+        LUT interpolation method: 'linear' or 'kdtree' (only used when downscale_method='lut')
     """
     base_path = Path(base_dir)
     base_path.mkdir(parents=True, exist_ok=True)
     
     date_str = datetime.now().strftime("%Y%m%d")
     
-    # Find next simulation number for this area
-    existing_sims = list(base_path.glob(f"{date_str}_{area_name}_simulation*"))
+    # Build method suffix for directory name
+    if downscale_method == 'snapwave':
+        method_suffix = "snapwave"
+    elif downscale_method == 'lut':
+        method_suffix = f"LUT_{lut_method}"
+    else:
+        method_suffix = downscale_method
+    
+    # Find next simulation number for this area and method combination
+    existing_sims = list(base_path.glob(f"{date_str}_{area_name}_{method_suffix}_simulation*"))
     sim_numbers = []
     for sim in existing_sims:
         try:
@@ -58,7 +88,7 @@ def get_output_directory(area_name: str = "kwajalein", base_dir: str = r"m:\ews_
             pass
     
     next_num = max(sim_numbers) + 1 if sim_numbers else 1
-    output_dir = base_path / f"{date_str}_{area_name}_simulation{next_num:03d}"
+    output_dir = base_path / f"{date_str}_{area_name}_{method_suffix}_simulation{next_num:03d}"
     output_dir.mkdir(parents=True, exist_ok=True)
     
     return output_dir
@@ -275,26 +305,67 @@ def main():
     # =================================================================
     
     # Area name
-    AREA_NAME = "kwajalein"
-    
-    # Output directory
-    output_dir = get_output_directory(area_name=AREA_NAME)
-    print(f"Output directory: {output_dir}")
+    AREA_NAME               = "kwajalein"
     
     # Kwajalein file paths
-    beware2_path        = r"m:\ews_roi_namur\01_data\BEWARE2data.nc"
-    transects_shp       = r'm:\ews_roi_namur\03_model_setup\input\kwajalein_transects.shp'
-    snapwave_template   = Path(r"m:\ews_roi_namur\03_model_setup\snapwave\01_kwajalein_opt")
-    snapwave_exe        = r"d:\Git\SnapWave\SnapWave\x64\Release\snapwave.exe"
-    
+    beware2_path            = r"m:\ews_roi_namur\01_data\BEWARE2data.nc"
+    transects_shp           = r"m:\ews_roi_namur\01_data\20260316_transects\output\transect_starting_WGS84.shp"
+    snapwave_template       = Path(r"m:\ews_roi_namur\03_waves_snapwave\03_model_setup\snapwave\01_kwajalein_opt")
+    snapwave_exe            = r"d:\Git\SnapWave\SnapWave\x64\Release\snapwave.exe"
+
+    # Continuous slope correction: interpolate stored factors within 0.05-0.20.
+    BEWARE_BEACH_SLOPE = 0.10  # change to 0.07 for a uniform 7% beach slope
+
+    # Profile matching (probability-weighted BEWARE2)
+    PROB_MATCH_MAT          = r"m:\ews_roi_namur\01_data\20260316_transects\output\Results\Kwaj_v1_Prob_Match.mat"
+    PROFILE_IMAGE_DIR       = Path(r"m:\ews_roi_namur\01_data\20260316_transects\output\pngs")
+    USE_PROFILE_MATCHING    = True      # Use probability-weighted BEWARE2 (True) or single profile (False)
+
+    # Transect filtering: 'all', 'every_nth', or 'by_id'
+    TRANSECT_FILTER_MODE    = 'by_id'
+    TRANSECT_FILTER_STEP    = 100       # Used when mode='every_nth' (e.g., 25, 100)
+    # Used when mode='by_id'
+    TRANSECT_FILTER_IDS     = ['T0001', 
+                               'T0037', 'T0038', 'T0039', 'T0040', 'T0041', 'T0042', 'T0043', 'T0044', 'T0045', 'T0046', 'T0047', 'T0048', 'T0049', 'T0050', 'T0051', 'T0052', 'T0053', 'T0054', 'T0055', 'T0056', 'T0057', 'T0058', 'T0059', 'T0060', 'T0061', 'T0062', 'T0063', 'T0064', 'T0065', 'T0066', 'T0067', 'T0068', 'T0069', 'T0070', 'T0071', 'T0072', 'T0073', 'T0074', 'T0075', 'T0076', 'T0077', 'T0078',
+                               'T0751', 'T0946', 'T0973', 'T0995', 'T1559', 'T1559', 'T2299', 'T2458', 'T2939']  
+    COMPUTE_R2_PERCENTILES  = True     # R2 percentile estimates from BEWARE2
+
+    # Downscaling method: 'snapwave' (dynamic model) or 'lut' (lookup table)
+    DOWNSCALE_METHOD        = 'lut'
+
     # Forecast configuration
-    FORECAST_HOURS          = 4*24      # 4 days
-    HISTORICAL_DAYS         = 1         # 1 day history
-    BEWARE2_PROFILE_IDX     = 0
-    COARSENING_FACTOR       = 12        # hourly for SnapWave (from hourly WW3)
+    FORECAST_HOURS          = 5*24      # 5 days
+    HISTORICAL_DAYS         = 0.5       # 0.5 day history
+    BEWARE2_PROFILE_IDX     = 0         # Fallback profile index if not using profile matching
+    COARSENING_FACTOR       = 1         # hourly for SnapWave (from hourly WW3)
     USE_TIDAL_PREDICTION    = True      # Use tidal constituents for water level
     CONSTANT_WATER_LEVEL    = 0.5       # Fallback if not using tidal prediction (m above MSL)
-    MIN_EXTRACTION_DEPTH    = 50.0      # Minimum water depth [m] for SnapWave extraction
+    MIN_EXTRACTION_DEPTH    = 50.0      # Minimum water depth [m] for wave extraction
+
+    # LUT configuration (only used when DOWNSCALE_METHOD == 'lut')
+    # LUT dimensionality:
+    #   '3d' -> features (Hs, Tp, Dir); use version003 (wind constant in SWAN)
+    #   '4d' -> features (Hs, Tp, Dir, Wind speed); use version004 (5 wind speeds)
+    LUT_DIMS                = '4d'
+    if LUT_DIMS == '4d':
+        LUT_NC_PATH         = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version004_lut_with_winds_5x\wavm-waves-D41_200-400_m.nc")
+        LUT_BCW_PATH        = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version004_lut_with_winds_5x\wave_conditions_with_wind.bcw")
+    else:
+        LUT_NC_PATH         = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version003_lut_with_wind\wavm-waves-D41_200-400_m.nc")
+        LUT_BCW_PATH        = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version003_lut_with_wind\wave_conditions.bcw")
+    LUT_OFFSHORE_LON        = 167.6     # Offshore point for WW3 extraction (deep water)
+    LUT_OFFSHORE_LAT        = 9.5       # Should match the LUT domain's offshore boundary
+    LUT_METHOD              = 'linear'  # 'linear' (grid-based), 'kdtree', or 'nearest'
+    LUT_K                   = 4         # Number of neighbors for kdtree method
+    LUT_FALLBACK_WIND       = 7.0       # Constant wind [m/s] when 4D and WW3 has no wind
+    
+    # Output directory (now includes downscaling method in path)
+    output_dir              = get_output_directory(
+        area_name=AREA_NAME,
+        downscale_method=DOWNSCALE_METHOD,
+        lut_method=f"{LUT_METHOD}_{LUT_DIMS}"
+    )
+    print(f"Output directory: {output_dir}")
     
     # =================================================================
     # INITIALIZE FORECASTER & LOAD TRANSECTS
@@ -306,8 +377,37 @@ def main():
         transect_shapefile=transects_shp,
         downscale_method='direct'
     )
-    transects = forecaster.transects
-    print(f"Loaded {len(transects)} transects")
+    slope_metadata = forecaster.beware2.set_beach_slope(
+        BEWARE_BEACH_SLOPE, method="interpolated")
+    print(f"BEWARE slope correction: {slope_metadata}")
+    transects_all = forecaster.transects
+    print(f"Loaded {len(transects_all)} transects")
+
+    # Load profile matching probabilities and filter transects
+    profile_matcher = None
+    prob_indices = None
+    if USE_PROFILE_MATCHING:
+        print(f"\nLoading profile matching from: {PROB_MATCH_MAT}")
+        profile_matcher = ProfileMatcher(PROB_MATCH_MAT)
+
+        print(f"\nFiltering transects (mode='{TRANSECT_FILTER_MODE}')...")
+        transects, prob_indices = filter_transects(
+            transects=transects_all,
+            profile_matcher=profile_matcher,
+            mode=TRANSECT_FILTER_MODE,
+            step=TRANSECT_FILTER_STEP if TRANSECT_FILTER_MODE == 'every_nth' else None,
+            ids=TRANSECT_FILTER_IDS if TRANSECT_FILTER_MODE == 'by_id' else None
+        )
+        if not transects:
+            print("ERROR: No transects after filtering. Check transect ID matching.")
+            forecaster.close()
+            return
+    else:
+        transects = transects_all
+
+    # Update forecaster transects to filtered set
+    forecaster.transects = transects
+    print(f"Using {len(transects)} transects for forecast")
     
     # =================================================================
     # PLOT MODEL EXTENT AND BOUNDARY POINTS
@@ -389,99 +489,165 @@ def main():
     )
     
     # =================================================================
-    # STEP 2: RUN SNAPWAVE NEARSHORE DOWNSCALING
+    # STEP 2 & 3: NEARSHORE DOWNSCALING + EXTRACTION AT TRANSECTS
     # =================================================================
-    
+
     print("\n" + "="*70)
-    print("STEP 2: RUNNING SNAPWAVE DOWNSCALING")
+    print(f"STEP 2: RUNNING {DOWNSCALE_METHOD.upper()} DOWNSCALING")
     print("="*70)
-    
+
     snapwave_data = None
-    snapwave_run_dir = output_dir / "02_snapwave"
-    
-    if snapwave_template.exists():
-        start_time = pd.to_datetime(spatial_data['time'].values[0])
-        
-        prepare_snapwave_inputs(
-            spatial_data=spatial_data,
-            snapwave_template_dir=snapwave_template,
-            snapwave_run_dir=snapwave_run_dir,
-            start_time=start_time,
-            water_levels=tide_levels if USE_TIDAL_PREDICTION else None,
-            constant_dspr=20.0,
-            constant_wl=CONSTANT_WATER_LEVEL,
-            coarsening_factor=COARSENING_FACTOR,
-            write_windlist=True,
-            wind_speed_range=(5.0, 10.0),
-            wind_dir_range=(50.0, 90.0)
-        )
-        
-        if USE_TIDAL_PREDICTION:
-            print(f"  SnapWave using time-varying tidal water levels")
-        else:
-            print(f"  SnapWave using constant water level: {CONSTANT_WATER_LEVEL:.3f} m")
-        
-        success = run_snapwave(snapwave_run_dir, snapwave_exe)
-        
-        if success:
-            snapwave_data = xr.open_dataset(snapwave_run_dir / "snapwave_map.nc")
-            print(f"  Loaded SnapWave results: {snapwave_run_dir / 'snapwave_map.nc'}")
-            
-            # Create comparison plots
-            create_comparison_plots(
-                spatial_data=spatial_data,
-                snapwave_data=snapwave_data,
-                transects=transects,
-                output_dir=output_dir,
-                n_snapshots=6,
-                subfolder="03_downscaled_forecast",
-                zoom_box=(166.85, 167.80, 8.65, 9.45)  # Zoomed view around Kwajalein Atoll
-            )
-        else:
-            print("  SnapWave failed - will use WW3 offshore data")
-    else:
-        print(f"  WARNING: SnapWave template not found: {snapwave_template}")
-    
-    # =================================================================
-    # STEP 3: EXTRACT NEARSHORE CONDITIONS AT TRANSECTS
-    # =================================================================
-    
-    print("\n" + "="*70)
-    print("STEP 3: EXTRACTING NEARSHORE CONDITIONS AT TRANSECTS")
-    print("="*70)
-    
+    lut_result = None
     transect_wave_data = {}
-    
-    if snapwave_data is not None:
-        print("  Using SnapWave downscaled data at transect locations")
-        try:
-            transect_wave_data = extract_snapwave_at_transects(
-                snapwave_data=snapwave_data,
+
+    if DOWNSCALE_METHOD == 'snapwave':
+        # ----- SnapWave (dynamic model) workflow -----
+        snapwave_run_dir = output_dir / "02_snapwave"
+
+        if snapwave_template.exists():
+            start_time = pd.to_datetime(spatial_data['time'].values[0])
+
+            prepare_snapwave_inputs(
                 spatial_data=spatial_data,
-                transects=transects,
-                min_depth=MIN_EXTRACTION_DEPTH
+                snapwave_template_dir=snapwave_template,
+                snapwave_run_dir=snapwave_run_dir,
+                start_time=start_time,
+                water_levels=tide_levels if USE_TIDAL_PREDICTION else None,
+                constant_dspr=20.0,
+                constant_wl=CONSTANT_WATER_LEVEL,
+                coarsening_factor=COARSENING_FACTOR,
+                write_windlist=True,
+                wind_speed_range=(5.0, 10.0),
+                wind_dir_range=(50.0, 90.0)
             )
-            
-            for t_id, data in transect_wave_data.items():
-                print(f"    {t_id}: Hs={data['hs'].mean():.2f}±{data['hs'].std():.2f}m, "
-                      f"Tp={data['tp'].mean():.1f}±{data['tp'].std():.1f}s")
-        except Exception as e:
-            print(f"  ERROR extracting from SnapWave: {e}")
-            print("  Will fall back to WW3 data for BEWARE2 runup calculation")
-            # Keep snapwave_data for visualization, but clear extracted data
-            transect_wave_data = {}
-    
-    # Fallback to WW3 if SnapWave extraction failed
+
+            if USE_TIDAL_PREDICTION:
+                print(f"  SnapWave using time-varying tidal water levels")
+            else:
+                print(f"  SnapWave using constant water level: {CONSTANT_WATER_LEVEL:.3f} m")
+
+            success = run_snapwave(snapwave_run_dir, snapwave_exe)
+
+            if success:
+                snapwave_data = xr.open_dataset(snapwave_run_dir / "snapwave_map.nc")
+                print(f"  Loaded SnapWave results: {snapwave_run_dir / 'snapwave_map.nc'}")
+
+                create_comparison_plots(
+                    spatial_data=spatial_data,
+                    snapwave_data=snapwave_data,
+                    transects=transects,
+                    output_dir=output_dir,
+                    n_snapshots=6,
+                    subfolder="03_downscaled_forecast",
+                    zoom_box=(166.85, 167.80, 8.65, 9.45)
+                )
+
+                # Extract at transects
+                print("\n  Extracting SnapWave results at transect locations...")
+                try:
+                    transect_wave_data = extract_snapwave_at_transects(
+                        snapwave_data=snapwave_data,
+                        spatial_data=spatial_data,
+                        transects=transects,
+                        min_depth=MIN_EXTRACTION_DEPTH
+                    )
+                    for t_id, data in transect_wave_data.items():
+                        print(f"    {t_id}: Hs={np.nanmean(data['hs']):.2f}\u00b1{np.nanstd(data['hs']):.2f}m, "
+                              f"Tp={np.nanmean(data['tp']):.1f}\u00b1{np.nanstd(data['tp']):.1f}s")
+                except Exception as e:
+                    print(f"  ERROR extracting from SnapWave: {e}")
+                    transect_wave_data = {}
+            else:
+                print("  SnapWave failed - will use WW3 offshore data")
+        else:
+            print(f"  WARNING: SnapWave template not found: {snapwave_template}")
+
+    elif DOWNSCALE_METHOD == 'lut':
+        # ----- LUT (lookup table) workflow -----
+        print(f"  LUT file: {LUT_NC_PATH}")
+
+        include_wind = (LUT_DIMS == '4d')
+        lut_context = load_lut(
+            lut_nc_path=LUT_NC_PATH,
+            bcw_path=LUT_BCW_PATH,
+            include_wind=include_wind,
+        )
+        print(f"  LUT loaded as {lut_context['n_dims']}D")
+
+        # Extract WW3 forcing at offshore point (with wind if 4D)
+        lut_times, lut_forcing = extract_ww3_offshore_forcing(
+            spatial_data=spatial_data,
+            offshore_lon=LUT_OFFSHORE_LON,
+            offshore_lat=LUT_OFFSHORE_LAT,
+            coarsening_factor=COARSENING_FACTOR,
+            include_wind=include_wind,
+            fallback_wind=LUT_FALLBACK_WIND,
+        )
+
+        # Run LUT interpolation (pass output_dir to save missing conditions report)
+        lut_result = run_lut_downscaling(
+            lut_context=lut_context,
+            times=lut_times,
+            forcing=lut_forcing,
+            method=LUT_METHOD,
+            k=LUT_K,
+            output_dir=output_dir
+        )
+
+        # Save LUT output netCDF
+        lut_output_dir = output_dir / "02_lut"
+        lut_output_dir.mkdir(parents=True, exist_ok=True)
+        save_output_netcdf(
+            out_path=lut_output_dir / "lut_estimate.nc",
+            times=lut_result['times'],
+            maps_dict=lut_result['maps_dict'],
+            lats=lut_result['lats'],
+            lons=lut_result['lons'],
+            grid_dims=lut_result['grid_dims']
+        )
+
+        # Create WW3 vs LUT comparison plots (same style as SnapWave)
+        lut_method_label = f"LUT {LUT_METHOD.capitalize()}"
+        create_lut_spatial_plots(
+            lut_result=lut_result,
+            spatial_data=spatial_data,
+            transects=transects,
+            output_dir=output_dir,
+            method_label=lut_method_label,
+            n_snapshots=6,
+            subfolder="03_downscaled_forecast",
+            hs_vmax=3.0,
+            zoom_box=(166.85, 167.80, 8.65, 9.45)
+        )
+
+        # Extract at transects
+        print("\n  Extracting LUT results at transect locations...")
+        transect_wave_data = extract_lut_at_transects(
+            lut_result=lut_result,
+            transects=transects,
+            min_depth=MIN_EXTRACTION_DEPTH
+        )
+
+        for t_id, data in transect_wave_data.items():
+            print(f"    {t_id}: Hs={np.nanmean(data['hs']):.2f}\u00b1{np.nanstd(data['hs']):.2f}m, "
+                  f"Tp={np.nanmean(data['tp']):.1f}\u00b1{np.nanstd(data['tp']):.1f}s")
+
+        lut_context['ds'].close()
+
+    else:
+        raise ValueError(f"Unknown DOWNSCALE_METHOD: '{DOWNSCALE_METHOD}'. Use 'snapwave' or 'lut'.")
+
+    # Fallback to WW3 if downscaling produced no data
     if not transect_wave_data:
-        print("  Using WW3 offshore data at transect locations")
+        print("  Using WW3 offshore data at transect locations (fallback)")
         for transect in transects:
             lon_idx = np.argmin(np.abs(spatial_data['lon'].values - transect.longitude))
             lat_idx = np.argmin(np.abs(spatial_data['lat'].values - transect.latitude))
-            
+
             hs_ts = spatial_data['hs'].isel(lon=lon_idx, lat=lat_idx).values.flatten()
             tp_ts = spatial_data['tp'].isel(lon=lon_idx, lat=lat_idx).values.flatten()
             times = spatial_data['time'].values
-            
+
             transect_wave_data[transect.id] = {
                 'time': times,
                 'hs': hs_ts,
@@ -497,16 +663,34 @@ def main():
     print("\n" + "="*70)
     print("STEP 4: COMPUTING WAVE RUNUP (BEWARE2)")
     print("="*70)
-    
+
+    if USE_PROFILE_MATCHING and profile_matcher is not None:
+        print(f"  Using probability-weighted BEWARE2 ({profile_matcher.n_cr2} CR2 profiles)")
+        if COMPUTE_R2_PERCENTILES:
+            n_estimates = forecaster.beware2.r2_data.shape[0]
+            print(f"  Computing R2 uncertainty envelope from {n_estimates} replicate estimates")
+    else:
+        print(f"  Using single profile index: {BEWARE2_PROFILE_IDX}")
+
     # Interpolate tide levels to match transect data times
     print(f"\n  Interpolating tidal water levels to transect timesteps...")
-    
+
+    # Extract offshore WW3 data for each transect (for CSV comparison)
+    ww3_offshore_data = {}
+    if spatial_data is not None:
+        for transect in transects:
+            lon_idx = np.argmin(np.abs(spatial_data['lon'].values - transect.longitude))
+            lat_idx = np.argmin(np.abs(spatial_data['lat'].values - transect.latitude))
+            hs_ts = spatial_data['hs'].isel(lon=lon_idx, lat=lat_idx).values.flatten()
+            tp_ts = spatial_data['tp'].isel(lon=lon_idx, lat=lat_idx).values.flatten()
+            ww3_offshore_data[transect.id] = {'hs': hs_ts, 'tp': tp_ts}
+
     all_results = []
-    
-    for transect in transects:
+
+    for ti, transect in enumerate(transects):
         wave_data = transect_wave_data[transect.id]
         n_times = len(wave_data['time'])
-        
+
         # Interpolate tidal water levels to match wave data times
         if USE_TIDAL_PREDICTION:
             tide_times_numeric = tide_times.astype('datetime64[s]').astype(float)
@@ -514,30 +698,101 @@ def main():
             wl_array = np.interp(wave_times_numeric, tide_times_numeric, tide_levels)
         else:
             wl_array = np.full(n_times, CONSTANT_WATER_LEVEL)
-        
-        r2_mean, r2_std = forecaster.beware2.query_runup(
-            hs=wave_data['hs'],
-            tp=wave_data['tp'],
-            wl=wl_array,
-            profile_idx=BEWARE2_PROFILE_IDX,
-            method='linear'
-        )
-        
-        print(f"  {transect.id}: R2% = {r2_mean.min():.2f} - {r2_mean.max():.2f} m, "
-              f"WL = {wl_array.min():.2f} - {wl_array.max():.2f} m")
-        
+
+        # Handle NaN timesteps (e.g., from sparse LUT grid or shallow extraction depth)
+        # Fall back to offshore WW3 conditions where downscaled data is NaN
+        hs_arr = wave_data['hs'].copy()
+        tp_arr = wave_data['tp'].copy()
+        offshore = ww3_offshore_data.get(transect.id, {})
+        hs_offshore = offshore.get('hs', np.full(n_times, np.nan))
+        tp_offshore = offshore.get('tp', np.full(n_times, np.nan))
+
+        nan_mask = ~np.isfinite(hs_arr) | ~np.isfinite(tp_arr) | (hs_arr <= 0)
+        n_fallback = nan_mask.sum()
+        if n_fallback > 0 and len(hs_offshore) >= n_times:
+            hs_arr[nan_mask] = hs_offshore[nan_mask] if len(hs_offshore) == n_times else hs_offshore[:n_times][nan_mask]
+            tp_arr[nan_mask] = tp_offshore[nan_mask] if len(tp_offshore) == n_times else tp_offshore[:n_times][nan_mask]
+            print(f"  {transect.id}: Filled {n_fallback}/{n_times} NaN timesteps with offshore WW3 conditions")
+
+        valid = np.isfinite(hs_arr) & np.isfinite(tp_arr) & (hs_arr > 0)
+
+        # Initialize result arrays
+        r2_median = np.full(n_times, np.nan)
+        r2_q25    = np.full(n_times, np.nan)
+        r2_q75    = np.full(n_times, np.nan)
+        r2_low    = np.full(n_times, np.nan)
+        r2_high   = np.full(n_times, np.nan)
+        r2_mean   = np.full(n_times, np.nan)
+        r2_std    = np.full(n_times, np.nan)
+        has_envelope = False
+
+        if valid.any():
+            if USE_PROFILE_MATCHING and profile_matcher is not None and prob_indices is not None:
+                # GMIND condition lookup (Van Dongeren et al. 2024): retains all 8
+                # bounding conditions as separate distribution samples.
+                prob_idx = prob_indices[ti]
+                r2_result = profile_matcher.query_runup_weighted(
+                    hs=hs_arr[valid],
+                    tp=tp_arr[valid],
+                    wl=wl_array[valid],
+                    transect_idx=prob_idx,
+                    beware2_db=forecaster.beware2,
+                    method='gmind'
+                )
+                r2_median[valid] = r2_result['r2_median']
+                r2_q25[valid]    = r2_result['r2_q25']
+                r2_q75[valid]    = r2_result['r2_q75']
+                r2_low[valid]    = r2_result['r2_low']
+                r2_high[valid]   = r2_result['r2_high']
+                r2_mean[valid]   = r2_result['r2_mean']
+                # Std from spread of 5 estimates
+                r2_std[valid] = (r2_result['r2_high'] - r2_result['r2_low']) / 2.0
+                has_envelope = True
+            else:
+                # Single-profile BEWARE2 query (fallback)
+                r2_mean_v, r2_std_v = forecaster.beware2.query_runup(
+                    hs=hs_arr[valid],
+                    tp=tp_arr[valid],
+                    wl=wl_array[valid],
+                    profile_idx=BEWARE2_PROFILE_IDX,
+                    method='linear'
+                )
+                r2_mean[valid] = r2_mean_v
+                r2_std[valid] = r2_std_v
+
+        n_valid = valid.sum()
+        if n_valid > 0:
+            env_info = ""
+            if has_envelope:
+                spread = np.nanmean(r2_high[valid] - r2_low[valid])
+                env_info = f", spread={spread:.3f}m"
+            r2_disp = r2_median if has_envelope else r2_mean
+            print(f"  {transect.id}: R2% = {np.nanmin(r2_disp):.2f} - {np.nanmax(r2_disp):.2f} m, "
+                  f"WL = {wl_array.min():.2f} - {wl_array.max():.2f} m "
+                  f"({n_valid}/{n_times} valid){env_info}")
+        else:
+            print(f"  {transect.id}: No valid wave data (all NaN or zero)")
+
         for i in range(n_times):
-            all_results.append({
+            row = {
                 'transect_id': transect.id,
                 'time': wave_data['time'][i],
-                'hs': wave_data['hs'][i],
-                'tp': wave_data['tp'][i],
+                'hs': hs_arr[i],
+                'tp': tp_arr[i],
+                'hs_offshore': hs_offshore[i] if i < len(hs_offshore) else np.nan,
+                'tp_offshore': tp_offshore[i] if i < len(tp_offshore) else np.nan,
                 'wl': wl_array[i],
                 'r2_mean': r2_mean[i],
                 'r2_std': r2_std[i],
+                'r2_median': r2_median[i],
+                'r2_q25': r2_q25[i],
+                'r2_q75': r2_q75[i],
+                'r2_low': r2_low[i],
+                'r2_high': r2_high[i],
                 'lon': transect.longitude,
                 'lat': transect.latitude
-            })
+            }
+            all_results.append(row)
     
     df = pd.DataFrame(all_results)
     
@@ -571,19 +826,79 @@ def main():
     # Use mean water level for visualization reference line
     mean_water_level = tide_levels.mean() if USE_TIDAL_PREDICTION else CONSTANT_WATER_LEVEL
     
+    # Build downscale label for transect plots
+    if DOWNSCALE_METHOD == 'lut':
+        ds_label = f"LUT {LUT_METHOD.capitalize()} Nearshore"
+    else:
+        ds_label = 'SnapWave Nearshore'
+
+    _now = pd.Timestamp.utcnow()
+
     create_transect_visualizations(
         df=df,
         spatial_data=spatial_data,
         snapwave_data=snapwave_data,
         transects=transects,
         output_dir=output_dir,
-        water_level=float(mean_water_level)
+        water_level=float(mean_water_level),
+        downscaled_wave_data=transect_wave_data if DOWNSCALE_METHOD == 'lut' else None,
+        downscale_label=ds_label,
+        zoom_box=(166.85, 167.80, 8.65, 9.45),
+        lut_result=lut_result,
+        all_transects=transects_all,
+        now_time=_now,
     )
-    
+
+    _prob_idx_map = (
+        {transects[ti].id: prob_indices[ti] for ti in range(len(transects))}
+        if USE_PROFILE_MATCHING and prob_indices is not None else None
+    )
+    create_twl_histogram(
+        df=df,
+        transects=transects,
+        output_dir=output_dir,
+        now_time=_now,
+        beware2_db=forecaster.beware2 if USE_PROFILE_MATCHING else None,
+        profile_matcher=profile_matcher if USE_PROFILE_MATCHING else None,
+        transect_prob_indices=_prob_idx_map,
+    )
+
+    # =================================================================
+    # STEP 6: PROFILE MATCHING IMAGES & PROBABILITY SUMMARIES
+    # =================================================================
+
+    if USE_PROFILE_MATCHING and profile_matcher is not None:
+        print("\n" + "="*70)
+        print("STEP 6: PROFILE MATCHING VISUALIZATIONS")
+        print("="*70)
+
+        # Copy matched profile images to transect folders
+        print("\n  Copying profile matching images...")
+        copy_profile_images(
+            transects=transects,
+            profile_image_dir=PROFILE_IMAGE_DIR,
+            output_dir=output_dir,
+            prefix="Kwaj",
+            version="v1"
+        )
+
+        # Create probability summary bar charts per transect
+        print("  Creating probability summary plots...")
+        for ti, transect in enumerate(transects):
+            prob_idx = prob_indices[ti]
+            create_probability_summary(
+                profile_matcher=profile_matcher,
+                transect_idx=prob_idx,
+                transect_id=transect.id,
+                output_dir=output_dir,
+                top_n=10
+            )
+        print(f"  Generated probability summaries for {len(transects)} transects")
+
     # =================================================================
     # SUMMARY
     # =================================================================
-    
+
     forecaster.close()
     
     print("\n" + "="*70)
@@ -595,10 +910,20 @@ def main():
     print("  - kwajalein_runup_forecast.csv (combined data)")
     print("  - spatial_wave_forecast.nc (WW3 gridded data)")
     print("  - 01_original_forecast/ (WW3 spatial maps)")
-    if snapwave_data is not None:
+    if DOWNSCALE_METHOD == 'snapwave' and snapwave_data is not None:
         print("  - 02_snapwave/ (SnapWave model files)")
         print("  - 03_downscaled_forecast/ (comparison maps)")
+    elif DOWNSCALE_METHOD == 'lut':
+        print("  - 02_lut/ (LUT output netCDF)")
+        print(f"  - 03_downscaled_forecast/ (LUT {LUT_METHOD} spatial maps)")
+    print(f"  - Downscaling method: {DOWNSCALE_METHOD}")
     print(f"  - Individual transect folders: {len(transects)} transects")
+    if USE_PROFILE_MATCHING:
+        print(f"  - Profile matching: probability-weighted ({profile_matcher.n_cr2} CR2 profiles)")
+        print(f"  - Transect filter: {TRANSECT_FILTER_MODE}" +
+              (f" (step={TRANSECT_FILTER_STEP})" if TRANSECT_FILTER_MODE == 'every_nth' else ""))
+        if COMPUTE_R2_PERCENTILES:
+            print(f"  - R2 uncertainty envelope: r2_low, r2_high (from {forecaster.beware2.r2_data.shape[0]} replicates)")
     print("\nForecast covers:")
     print(f"  - Time period: {FORECAST_HOURS} hours + {HISTORICAL_DAYS} day history")
     if USE_TIDAL_PREDICTION:
