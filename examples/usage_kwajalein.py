@@ -38,6 +38,7 @@ from beware_ews import (
 )
 from wave_lut import (
     load_lut,
+    lut_values_at_point,
     extract_ww3_offshore_forcing,
     run_lut_downscaling,
     extract_lut_at_transects,
@@ -353,6 +354,18 @@ def main():
     else:
         LUT_NC_PATH         = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version003_lut_with_wind\wavm-waves-D41_200-400_m.nc")
         LUT_BCW_PATH        = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version003_lut_with_wind\wave_conditions.bcw")
+    # Multi-part LUT (v005 = v004 + two fill parts): LUT_NC_PATH / LUT_BCW_PATH may be equal-length
+    # lists, one entry per part (BCW length must equal the part's scenario count; same grid).
+    # LUT_DIMS = '4d'
+    # _LUT_DIR = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut")
+    # _V005 = _LUT_DIR / "version005_fill_lowsteepness"
+    # LUT_NC_PATH         = [_LUT_DIR / "version004_lut_with_winds_5x" / "wavm-waves-D41_200-400_m.nc",
+    #                        _V005 / "part1" / "wavm-waves-D41_200-400_m.nc",
+    #                        _V005 / "part2" / "wavm-waves-D41_200-400_m.nc"]
+    # LUT_BCW_PATH        = [_LUT_DIR / "version004_lut_with_winds_5x" / "wave_conditions_with_wind.bcw",
+    #                        _V005 / "part1" / "wave_conditions_with_wind.bcw",
+    #                        _V005 / "part2" / "wave_conditions_with_wind.bcw"]
+    LUT_REKEY_HS            = False     # True: re-key query Hs so the LUT's Hs at the offshore point equals the forcing Hs
     LUT_OFFSHORE_LON        = 167.6     # Offshore point for WW3 extraction (deep water)
     LUT_OFFSHORE_LAT        = 9.5       # Should match the LUT domain's offshore boundary
     LUT_METHOD              = 'linear'  # 'linear' (grid-based), 'kdtree', or 'nearest'
@@ -564,7 +577,7 @@ def main():
 
     elif DOWNSCALE_METHOD == 'lut':
         # ----- LUT (lookup table) workflow -----
-        print(f"  LUT file: {LUT_NC_PATH}")
+        print(f"  LUT file(s): {LUT_NC_PATH}")
 
         include_wind = (LUT_DIMS == '4d')
         lut_context = load_lut(
@@ -573,6 +586,12 @@ def main():
             include_wind=include_wind,
         )
         print(f"  LUT loaded as {lut_context['n_dims']}D")
+
+        hs_at_query_cell = None
+        if LUT_REKEY_HS:
+            hs_at_query_cell = lut_values_at_point(
+                lut_context, LUT_OFFSHORE_LON, LUT_OFFSHORE_LAT, role='hs'
+            )
 
         # Extract WW3 forcing at offshore point (with wind if 4D)
         lut_times, lut_forcing = extract_ww3_offshore_forcing(
@@ -591,7 +610,8 @@ def main():
             forcing=lut_forcing,
             method=LUT_METHOD,
             k=LUT_K,
-            output_dir=output_dir
+            output_dir=output_dir,
+            hs_at_query_cell=hs_at_query_cell,
         )
 
         # Save LUT output netCDF
@@ -632,7 +652,8 @@ def main():
             print(f"    {t_id}: Hs={np.nanmean(data['hs']):.2f}\u00b1{np.nanstd(data['hs']):.2f}m, "
                   f"Tp={np.nanmean(data['tp']):.1f}\u00b1{np.nanstd(data['tp']):.1f}s")
 
-        lut_context['ds'].close()
+        for _ds in lut_context['datasets']:
+            _ds.close()
 
     else:
         raise ValueError(f"Unknown DOWNSCALE_METHOD: '{DOWNSCALE_METHOD}'. Use 'snapwave' or 'lut'.")

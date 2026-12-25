@@ -374,6 +374,44 @@ def build_lut_grid_indices(lut_features):
     return out
 
 
+def get_bounds_and_weight(val, vals_arr):
+    """Find lower/upper indices and interpolation weight for a value.
+
+    Always returns two distinct indices when possible, so that
+    interpolation spans two grid levels even at boundaries.
+    """
+    n = len(vals_arr) - 1
+    if n == 0:
+        return 0, 0, 0.0
+    if val <= vals_arr[0]:
+        return 0, 1, 0.0
+    if val >= vals_arr[-1]:
+        return n - 1, n, 1.0
+    idx_upper = int(np.searchsorted(vals_arr, val))
+    idx_lower = idx_upper - 1
+    v_lower = vals_arr[idx_lower]
+    v_upper = vals_arr[idx_upper]
+    weight = (val - v_lower) / (v_upper - v_lower)
+    return idx_lower, idx_upper, weight
+
+
+def get_dir_bounds_and_weight(val, dir_arr):
+    """Handle circular direction interpolation."""
+    val = val % 360
+    n = len(dir_arr)
+    if n <= 1:
+        return 0, 0, 0.0
+    steps = np.diff(dir_arr)
+    max_step = steps.max() if len(steps) > 0 else 360.0
+    wrap_gap = (dir_arr[0] + 360.0) - dir_arr[-1]
+    if wrap_gap <= max_step and wrap_gap > 0:
+        if val > dir_arr[-1] or val < dir_arr[0]:
+            dist_from_last = (val - dir_arr[-1]) % 360.0
+            weight = dist_from_last / wrap_gap
+            return n - 1, 0, weight
+    return get_bounds_and_weight(val, dir_arr)
+
+
 def interpolate_maps_linear(lut_features, lut_maps_dict, query_features, diag=False, output_dir=None):
     """Grid-based N-linear interpolation of LUT maps with KDTree fallback.
 
@@ -455,42 +493,6 @@ def interpolate_maps_linear(lut_features, lut_maps_dict, query_features, diag=Fa
         print(f"  Grid is COMPLETE - every {n_dims}D corner is populated, no NaN expected.")
 
     m = query_features.shape[0]
-
-    def get_bounds_and_weight(val, vals_arr):
-        """Find lower/upper indices and interpolation weight for a value.
-
-        Always returns two distinct indices when possible, so that
-        interpolation spans two grid levels even at boundaries.
-        """
-        n = len(vals_arr) - 1
-        if n == 0:
-            return 0, 0, 0.0
-        if val <= vals_arr[0]:
-            return 0, 1, 0.0
-        if val >= vals_arr[-1]:
-            return n - 1, n, 1.0
-        idx_upper = int(np.searchsorted(vals_arr, val))
-        idx_lower = idx_upper - 1
-        v_lower = vals_arr[idx_lower]
-        v_upper = vals_arr[idx_upper]
-        weight = (val - v_lower) / (v_upper - v_lower)
-        return idx_lower, idx_upper, weight
-
-    def get_dir_bounds_and_weight(val, dir_arr):
-        """Handle circular direction interpolation."""
-        val = val % 360
-        n = len(dir_arr)
-        if n <= 1:
-            return 0, 0, 0.0
-        steps = np.diff(dir_arr)
-        max_step = steps.max() if len(steps) > 0 else 360.0
-        wrap_gap = (dir_arr[0] + 360.0) - dir_arr[-1]
-        if wrap_gap <= max_step and wrap_gap > 0:
-            if val > dir_arr[-1] or val < dir_arr[0]:
-                dist_from_last = (val - dir_arr[-1]) % 360.0
-                weight = dist_from_last / wrap_gap
-                return n - 1, 0, weight
-        return get_bounds_and_weight(val, dir_arr)
 
     # Pre-build KDTree for fallback over the full LUT (in normalized feature space)
     fallback_feat_vec = build_feature_vector_nd(lut_features)
@@ -605,6 +607,100 @@ def interpolate_maps_linear(lut_features, lut_maps_dict, query_features, diag=Fa
         print(f"    Done")
 
     return out_dict
+
+
+def rekey_query_hs(lut_features, hs_at_query_cell, query_features):
+    """Re-key the query Hs so the LUT reproduces the forcing Hs at the offshore cell.
+
+    The LUT is keyed on the Hs imposed at the SWAN boundary (BCW), but the Hs
+    SWAN actually delivers at the offshore query cell can differ from it (e.g.
+    sheltering, low-steepness scenarios). For each query row, at its
+    (Tp, Dir[, Wnd]) the 1-D relation BCW-Hs -> LUT-Hs-at-query-cell is built
+    along the Hs axis and inverted, so the returned Hs is the BCW Hs whose LUT
+    result at the query cell equals the forcing Hs.
+
+    Args:
+        lut_features: (n, D) LUT features (Hs first, then Tp, Dir[, Wnd])
+        hs_at_query_cell: (n,) the LUT's own Hs at the offshore query cell for
+            every scenario (see lut_values_at_point)
+        query_features: (m, D) query features; column 0 is the target Hs
+
+    Returns: (new_query_features (m, D) copy, diagnostics dict with
+        n_rekeyed, n_skipped, n_rows, mean_ratio = mean(new Hs / old Hs))
+    """
+    lut_features = np.asarray(lut_features, dtype=float)
+    query_features = np.asarray(query_features, dtype=float)
+    hs_cell = np.asarray(hs_at_query_cell, dtype=float)
+    if lut_features.shape[1] != query_features.shape[1]:
+        raise ValueError(
+            f"LUT features have {lut_features.shape[1]} dims but query has "
+            f"{query_features.shape[1]} dims; they must match."
+        )
+    if hs_cell.shape != (lut_features.shape[0],):
+        raise ValueError(
+            f"hs_at_query_cell has shape {hs_cell.shape}; expected ({lut_features.shape[0]},)."
+        )
+
+    grid = build_lut_grid_indices(lut_features)
+    axes_vals = grid['axes_vals']
+    scenario_grid = grid['scenario_grid']
+    n_dims = grid['n_dims']
+    hs_axis = axes_vals[0]
+
+    out = query_features.copy()
+    n_rekeyed = 0
+    ratios = []
+    for i in range(query_features.shape[0]):
+        row = query_features[i]
+        if np.any(np.isnan(row)):
+            continue
+
+        # Bounds and weights on the non-Hs axes, exactly as in interpolate_maps_linear
+        per_axis = []
+        for ax in range(1, n_dims):
+            if ax == 2:
+                per_axis.append(get_dir_bounds_and_weight(float(row[ax]), axes_vals[ax]))
+            else:
+                per_axis.append(get_bounds_and_weight(float(row[ax]), axes_vals[ax]))
+
+        hs_keys, hs_vals = [], []
+        for k, hs_level in enumerate(hs_axis):
+            total, acc, complete = 0.0, 0.0, True
+            for combo in product(*[(0, 1) for _ in per_axis]):
+                key = (k,) + tuple(per_axis[a][combo[a]] for a in range(len(per_axis)))
+                weight = 1.0
+                for a, c in enumerate(combo):
+                    w = per_axis[a][2]
+                    weight *= (1.0 - w) if c == 0 else w
+                idx = scenario_grid.get(key)
+                if idx is None or not np.isfinite(hs_cell[idx]):
+                    complete = False
+                    break
+                acc += weight * hs_cell[idx]
+                total += weight
+            if complete and total > 0:
+                hs_keys.append(float(hs_level))
+                hs_vals.append(acc / total)
+
+        if len(hs_keys) < 2:
+            continue
+        hs_keys = np.asarray(hs_keys)
+        # Make the relation non-decreasing so np.interp can invert it
+        hs_vals = np.maximum.accumulate(np.asarray(hs_vals))
+        new_hs = float(np.interp(row[0], hs_vals, hs_keys))
+        new_hs = float(np.clip(new_hs, hs_axis[0], hs_axis[-1]))
+        out[i, 0] = new_hs
+        n_rekeyed += 1
+        if row[0] > 0:
+            ratios.append(new_hs / row[0])
+
+    diag = {
+        'n_rows': int(query_features.shape[0]),
+        'n_rekeyed': n_rekeyed,
+        'n_skipped': int(query_features.shape[0]) - n_rekeyed,
+        'mean_ratio': float(np.mean(ratios)) if ratios else float('nan'),
+    }
+    return out, diag
 
 
 # =============================================================================
@@ -1054,23 +1150,104 @@ def load_lut(lut_nc_path, bcw_path=None, include_wind=False):
 
     Parameters
     ----------
-    lut_nc_path : str or Path
-        Path to LUT netCDF file (e.g., wavm-waves-D41_200-400_m.nc)
-    bcw_path : str or Path, optional
-        Path to BCW file defining LUT scenario features (Hs, Tp, Dir)
+    lut_nc_path : str, Path, or list of those
+        Path to LUT netCDF file (e.g., wavm-waves-D41_200-400_m.nc). A list
+        loads a multi-part LUT: the parts are concatenated along the scenario
+        dimension (lazily) in the order given.
+    bcw_path : str, Path, or list of those, optional
+        Path to BCW file defining LUT scenario features (Hs, Tp, Dir). For a
+        multi-part LUT this must be a list of the same length as lut_nc_path
+        (one BCW per part); each BCW must have exactly as many entries as its
+        part has scenarios, and all parts must share the same grid.
     include_wind : bool
         If True, append per-scenario wind speed (extracted from netCDF
-        windu/windv) as a 4th feature column. Required for 4D LUT lookup.
+        windu/windv, per part) as a 4th feature column. Required for 4D LUT lookup.
 
     Returns
     -------
     dict
         LUT context with keys: features, maps_dict, lats, lons, grid_dims, ds,
-        n_dims (3 or 4)
+        datasets, n_dims (3 or 4). 'ds' is the (first part's) dataset;
+        'datasets' lists every opened part (close them all when done).
     """
-    lut_nc_path = Path(lut_nc_path)
-    bcw_path = Path(bcw_path) if bcw_path else None
+    multipart = isinstance(lut_nc_path, (list, tuple))
+    if not multipart:
+        if isinstance(bcw_path, (list, tuple)):
+            raise ValueError("bcw_path is a list but lut_nc_path is a single path.")
+        return _load_lut_single(Path(lut_nc_path), Path(bcw_path) if bcw_path else None, include_wind)
 
+    nc_paths = [Path(p) for p in lut_nc_path]
+    if not nc_paths:
+        raise ValueError("lut_nc_path is an empty list.")
+    if not isinstance(bcw_path, (list, tuple)) or len(bcw_path) != len(nc_paths):
+        raise ValueError(
+            f"Multi-part LUT needs bcw_path as a list of the same length as lut_nc_path "
+            f"({len(nc_paths)} parts)."
+        )
+    bcw_paths = [Path(p) for p in bcw_path]
+
+    parts = []
+    for ip, (nc_p, bcw_p) in enumerate(zip(nc_paths, bcw_paths), start=1):
+        if not nc_p.exists():
+            raise FileNotFoundError(f"LUT netCDF not found (part {ip}): {nc_p}")
+        if not bcw_p.exists():
+            raise FileNotFoundError(f"BCW not found (part {ip}): {bcw_p}")
+        print(f"--- LUT part {ip}/{len(nc_paths)} ---")
+        bcw_entries = parse_bcw(bcw_p)
+        print(f"Parsed {len(bcw_entries)} LUT entries from BCW")
+        print(f"Opening LUT netCDF: {nc_p}")
+        ds = xr.open_dataset(nc_p, chunks={'time': -1, 'nmax': -1, 'mmax': -1})
+        scen_dim = detect_lut_in_netcdf(ds)[0]
+        n_scen = ds.sizes[scen_dim]
+        if len(bcw_entries) != n_scen:
+            raise ValueError(
+                f"Part {ip}: BCW has {len(bcw_entries)} entries but netCDF has {n_scen} "
+                f"scenarios ({bcw_p} vs {nc_p})."
+            )
+        parts.append((ds, build_lut_from_dataset(ds, bcw_entries=bcw_entries, include_wind=include_wind)))
+
+    # All parts must share grid, grid dims, period variable and role set
+    _, first = parts[0]
+    for ip, (_, other) in enumerate(parts[1:], start=2):
+        for name, a_arr, b_arr in (('lats', first[2], other[2]), ('lons', first[3], other[3])):
+            if np.shape(a_arr) != np.shape(b_arr) or not np.array_equal(a_arr, b_arr, equal_nan=True):
+                raise ValueError(f"Part {ip}: {name} differ from part 1; parts must share the same grid.")
+        if first[4] != other[4]:
+            raise ValueError(f"Part {ip}: grid dims {other[4]} differ from part 1 {first[4]}.")
+        if first[5] != other[5]:
+            raise ValueError(f"Part {ip}: period variable '{other[5]}' differs from part 1 '{first[5]}'.")
+
+    required = {'hs', 'tp', 'dir'}
+    features = np.vstack([p[1][0] for p in parts])
+    maps_dict = {}
+    for role in required:
+        arrs = [p[1][1][role] for p in parts]
+        maps_dict[role] = xr.concat(arrs, dim=arrs[0].dims[0], coords='minimal',
+                                    compat='override', join='override')
+    datasets = [p[0] for p in parts]
+    lats, lons, grid_dims, tp_var_name, tp_is_mean = first[2], first[3], first[4], first[5], first[6]
+
+    print(f"\nLUT loaded ({len(parts)} parts): {features.shape[0]} scenarios, "
+          f"variables: {list(maps_dict.keys())}")
+    print(f"  Period variable: '{tp_var_name}' "
+          f"({'MEAN period Tm01 - will be ~55-65% of spectral Tp' if tp_is_mean else 'spectral peak period Tp'})")
+
+    return {
+        'features': features,
+        'maps_dict': maps_dict,
+        'lats': lats,
+        'lons': lons,
+        'grid_dims': grid_dims,
+        'ds': datasets[0],
+        'datasets': datasets,
+        'tp_var_name': tp_var_name,
+        'tp_is_mean_period': tp_is_mean,
+        'n_dims': features.shape[1],
+    }
+
+
+def _load_lut_single(lut_nc_path: Path, bcw_path, include_wind):
+    """Single-file LUT load (original behaviour: count mismatch warns and truncates)."""
     if not lut_nc_path.exists():
         raise FileNotFoundError(f"LUT netCDF not found: {lut_nc_path}")
 
@@ -1102,10 +1279,50 @@ def load_lut(lut_nc_path, bcw_path=None, include_wind=False):
         'lons': lons,
         'grid_dims': grid_dims,
         'ds': ds,
+        'datasets': [ds],
         'tp_var_name': tp_var_name,
         'tp_is_mean_period': tp_is_mean,
         'n_dims': features.shape[1],
     }
+
+
+def lut_values_at_point(lut, lon, lat, role='hs'):
+    """Per-scenario value of a LUT map at the nearest valid grid cell to (lon, lat).
+
+    "Valid" = active cell (kcs == 1 when the dataset has kcs) with a finite,
+    non-fill (> -900) and non-negative value in the first scenario's map. Only
+    that single cell is read from the (lazy) maps.
+
+    Args:
+        lut: dict from load_lut()
+        lon, lat: target point (same units as the LUT x/y coordinates)
+        role: 'hs', 'tp' or 'dir'
+
+    Returns: (n_scenarios,) float array
+    """
+    maps = lut['maps_dict'][role]
+    lats = np.asarray(lut['lats'], dtype=float)
+    lons = np.asarray(lut['lons'], dtype=float)
+    ydim, xdim = lut['grid_dims']
+    if lats.ndim == 1:
+        lons, lats = np.meshgrid(lons, lats)
+
+    ref = np.asarray(maps.isel({maps.dims[0]: 0}).values, dtype=float)   # one 2-D map
+    valid = np.isfinite(ref) & (ref > -900.0) & (ref >= 0.0) & np.isfinite(lats) & np.isfinite(lons)
+    ds0 = lut.get('ds')
+    if ds0 is not None and 'kcs' in ds0:
+        valid &= (np.asarray(ds0['kcs'].values) == 1)
+    if not valid.any():
+        raise RuntimeError(f"No valid grid cell in LUT role '{role}'.")
+
+    dx = (lons - lon) * np.cos(np.deg2rad(lat))
+    dist = np.where(valid, np.hypot(dx, lats - lat), np.inf)
+    j, i = np.unravel_index(np.argmin(dist), dist.shape)
+    print(f"  LUT '{role}' at point ({lat:.4f}N, {lon:.4f}E): nearest valid cell "
+          f"({lats[j, i]:.4f}N, {lons[j, i]:.4f}E), {dist[j, i] * 111.0:.1f} km away")
+
+    vals = maps.isel({ydim: int(j), xdim: int(i)}).values
+    return np.asarray(vals, dtype=float)
 
 
 def extract_ww3_offshore_forcing(spatial_data, offshore_lon, offshore_lat,
@@ -1247,7 +1464,8 @@ def extract_ww3_offshore_forcing(spatial_data, offshore_lon, offshore_lat,
     return times, forcing
 
 
-def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, output_dir=None):
+def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, output_dir=None,
+                        hs_at_query_cell=None):
     """Run LUT interpolation to produce spatial wave maps.
 
     Parameters
@@ -1263,6 +1481,11 @@ def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, outpu
         or 'nearest' (single nearest neighbor)
     k : int
         Number of neighbors for kdtree method (default 4)
+    output_dir : Path, optional
+        Where to write the missing-conditions report
+    hs_at_query_cell : ndarray (n_scenarios,), optional
+        The LUT's own Hs at the offshore query cell (lut_values_at_point). If
+        given, the query Hs is re-keyed with rekey_query_hs before interpolation.
 
     Returns
     -------
@@ -1285,6 +1508,11 @@ def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, outpu
     else:
         query = np.column_stack([forcing['hs'], forcing['tp'], forcing['dir']])
         print(f"  Query: {len(times)} timesteps, 3D features (Hs, Tp, Dir)")
+
+    if hs_at_query_cell is not None:
+        query, rk = rekey_query_hs(features, hs_at_query_cell, query)
+        print(f"  Hs re-key: {rk['n_rekeyed']}/{rk['n_rows']} rows re-keyed, "
+              f"mean new/old Hs = {rk['mean_ratio']:.3f}")
 
     # Report NaN in query features
     n_nan_rows = np.any(np.isnan(query), axis=1).sum()
