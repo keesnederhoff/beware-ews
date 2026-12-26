@@ -1464,6 +1464,26 @@ def extract_ww3_offshore_forcing(spatial_data, offshore_lon, offshore_lat,
     return times, forcing
 
 
+def scale_hs_to_forcing(hs_maps, hs_lut_at_cell, hs_forcing, smin=0.3, smax=2.0):
+    """Scale each timestep's Hs map so the LUT matches the forcing Hs at the offshore cell.
+
+    rekey_query_hs cannot close where the LUT runs out of scenarios (e.g. Tp 6-8 s
+    stops at Hs 2 m) or below its lowest Hs. The remaining ratio forcing/LUT at the
+    offshore cell is applied to the whole Hs map, limited to smin..smax. It is 1
+    where the re-key closed. Negative fill values and NaN are left alone.
+
+    Returns: (scaled maps, (m,) scale factors)
+    """
+    hs_maps = np.array(hs_maps, dtype=float)
+    lut_hs = np.asarray(hs_lut_at_cell, dtype=float)
+    target = np.asarray(hs_forcing, dtype=float)
+    s = np.ones(len(target))
+    ok = np.isfinite(target) & np.isfinite(lut_hs) & (lut_hs > 0)
+    s[ok] = np.clip(target[ok] / lut_hs[ok], smin, smax)
+    factor = np.broadcast_to(s.reshape((-1,) + (1,) * (hs_maps.ndim - 1)), hs_maps.shape)
+    return np.where(hs_maps >= 0, hs_maps * factor, hs_maps), s
+
+
 def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, output_dir=None,
                         hs_at_query_cell=None):
     """Run LUT interpolation to produce spatial wave maps.
@@ -1485,7 +1505,8 @@ def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, outpu
         Where to write the missing-conditions report
     hs_at_query_cell : ndarray (n_scenarios,), optional
         The LUT's own Hs at the offshore query cell (lut_values_at_point). If
-        given, the query Hs is re-keyed with rekey_query_hs before interpolation.
+        given, the query Hs is re-keyed with rekey_query_hs before interpolation and the
+        Hs maps are scaled where that could not close (scale_hs_to_forcing).
 
     Returns
     -------
@@ -1532,6 +1553,19 @@ def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, outpu
         raise ValueError(f"Unknown interpolation method: '{method}'. Use 'linear', 'kdtree', or 'nearest'.")
 
     print(f"Interpolated {len(maps_out)} variables: {list(maps_out.keys())}")
+
+    if hs_at_query_cell is not None:
+        cell = {'hs': np.asarray(hs_at_query_cell, dtype=float)[:, None, None]}
+        if method == 'linear':
+            at_cell = interpolate_maps_linear(features, cell, query)['hs']
+        elif method == 'kdtree':
+            at_cell = interpolate_maps_kdtree(features, cell, query, k=k)['hs']
+        else:
+            at_cell = interpolate_maps_nearest(features, cell, query)['hs']
+        maps_out['hs'], scale = scale_hs_to_forcing(maps_out['hs'], np.asarray(at_cell).reshape(-1), forcing['hs'])
+        n_sc = int(np.sum(np.abs(scale - 1.0) > 0.05))
+        print(f"  Hs scaling after re-key: {n_sc}/{len(scale)} timesteps changed by more than 5 %, "
+              f"factor {scale.min():.2f}-{scale.max():.2f}")
 
     # Debug: compare WW3 forcing vs LUT output at domain centre
     lats_out = lut_context['lats']

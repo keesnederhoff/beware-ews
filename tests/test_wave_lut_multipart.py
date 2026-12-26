@@ -184,5 +184,21 @@ class RekeyTests(unittest.TestCase):
         self.assertEqual(diag['n_rekeyed'], 0)
 
 
+    def test_scaling_closes_and_keeps_fill(self):
+        maps = np.array([[[1.5, -999.0]], [[2.0, np.nan]], [[1.0, 1.0]], [[1.0, 1.0]]])
+        out, s = wl.scale_hs_to_forcing(maps, [1.5, 2.0, 1.0, 1.0], [2.4, 2.0, 9.0, np.nan])
+        np.testing.assert_allclose(s, [1.6, 1.0, 2.0, 1.0])
+        self.assertAlmostEqual(out[0, 0, 0], 2.4)
+        self.assertEqual(out[0, 0, 1], -999.0)
+        self.assertTrue(np.isnan(out[1, 0, 1]))
+
+    def test_downscaling_matches_forcing_beyond_lut_range(self):
+        hs_cell = wl.lut_values_at_point(self.lut, 167.0 + 0.1 * QUERY_CELL[1], 9.0 + 0.1 * QUERY_CELL[0])
+        top = 1.2 * hs_cell.max()                         # 20 % above what the LUT can deliver at this cell
+        f = {'hs': np.array([top]), 'tp': np.array([10.0]), 'dir': np.array([45.0]), 'wnd': np.array([7.0])}
+        r = wl.run_lut_downscaling(self.lut, np.array(['2026-01-01'], dtype='datetime64[ns]'), f, hs_at_query_cell=hs_cell)
+        self.assertAlmostEqual(float(r['maps_dict']['hs'][0, QUERY_CELL[0], QUERY_CELL[1]]), top, places=4)
+
+
 if __name__ == '__main__':
     unittest.main()
