@@ -349,8 +349,8 @@ def main():
     #   '4d' -> features (Hs, Tp, Dir, Wind speed); use version004 (5 wind speeds)
     LUT_DIMS                = '4d'
     if LUT_DIMS == '4d':
-        LUT_NC_PATH         = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version004_lut_with_winds_5x\wavm-waves-D41_200-400_m.nc")
-        LUT_BCW_PATH        = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version004_lut_with_winds_5x\wave_conditions_with_wind.bcw")
+        LUT_NC_PATH         = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version005_cold_full\wavm-waves-D41_200-400_m.nc")   # LUT v005 cold rebuild
+        LUT_BCW_PATH        = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version005_cold_full\wave_conditions_with_wind.bcw")
     else:
         LUT_NC_PATH         = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version003_lut_with_wind\wavm-waves-D41_200-400_m.nc")
         LUT_BCW_PATH        = Path(r"m:\ews_roi_namur\03_waves_SWAN\04_model_runs\version001_basin_155-178E\lut\version003_lut_with_wind\wave_conditions.bcw")
@@ -365,7 +365,7 @@ def main():
     # LUT_BCW_PATH        = [_LUT_DIR / "version004_lut_with_winds_5x" / "wave_conditions_with_wind.bcw",
     #                        _V005 / "part1" / "wave_conditions_with_wind.bcw",
     #                        _V005 / "part2" / "wave_conditions_with_wind.bcw"]
-    LUT_REKEY_HS            = False     # True: re-key query Hs so the LUT's Hs at the offshore point equals the forcing Hs
+    LUT_REKEY_HS            = True     # True: re-key query Hs so the LUT's Hs at the offshore point equals the forcing Hs
     LUT_OFFSHORE_LON        = 167.6     # Offshore point for WW3 extraction (deep water)
     LUT_OFFSHORE_LAT        = 9.5       # Should match the LUT domain's offshore boundary
     LUT_METHOD              = 'linear'  # 'linear' (grid-based), 'kdtree', or 'nearest'
