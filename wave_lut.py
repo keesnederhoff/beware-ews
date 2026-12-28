@@ -26,6 +26,10 @@ import os
 import dask
 dask.config.set(scheduler='synchronous')
 
+# Scenarios per dask chunk. One chunk for the whole LUT means every read, even of a single
+# cell, first loads the full variable (4.9 GB for LUT v005).
+LUT_CHUNK = 64
+
 
 # =============================================================================
 # LUT Parsing Functions
@@ -1196,7 +1200,7 @@ def load_lut(lut_nc_path, bcw_path=None, include_wind=False):
         bcw_entries = parse_bcw(bcw_p)
         print(f"Parsed {len(bcw_entries)} LUT entries from BCW")
         print(f"Opening LUT netCDF: {nc_p}")
-        ds = xr.open_dataset(nc_p, chunks={'time': -1, 'nmax': -1, 'mmax': -1})
+        ds = xr.open_dataset(nc_p, chunks={'time': LUT_CHUNK, 'nmax': -1, 'mmax': -1})
         scen_dim = detect_lut_in_netcdf(ds)[0]
         n_scen = ds.sizes[scen_dim]
         if len(bcw_entries) != n_scen:
@@ -1257,7 +1261,7 @@ def _load_lut_single(lut_nc_path: Path, bcw_path, include_wind):
         print(f"Parsed {len(bcw_entries)} LUT entries from BCW")
 
     print(f"Opening LUT netCDF: {lut_nc_path}")
-    ds = xr.open_dataset(lut_nc_path, chunks={'time': -1, 'nmax': -1, 'mmax': -1})
+    ds = xr.open_dataset(lut_nc_path, chunks={'time': LUT_CHUNK, 'nmax': -1, 'mmax': -1})
     print(f"  Variables: {list(ds.data_vars.keys())}")
     print(f"  Dimensions: {dict(ds.sizes)}")
 
@@ -1611,6 +1615,20 @@ def run_lut_downscaling(lut_context, times, forcing, method='linear', k=4, outpu
     }
 
 
+def _mean_depth_map(depth, block=LUT_CHUNK):
+    """2-D depth: the scenario mean of a 3-D (scenario, y, x) variable, read block by block."""
+    if depth.ndim != 3:
+        return depth.values
+    dim = depth.dims[0]
+    total, count = np.zeros(depth.shape[1:]), np.zeros(depth.shape[1:], dtype=int)
+    for i in range(0, depth.sizes[dim], block):
+        d = depth.isel({dim: slice(i, i + block)}).values
+        ok = np.isfinite(d)
+        total += np.where(ok, d, 0.0).sum(axis=0, dtype=float)
+        count += ok.sum(axis=0)
+    return np.where(count > 0, total / np.maximum(count, 1), np.nan)
+
+
 def extract_lut_at_transects(lut_result, transects, convert_dir_to_nautical=True, min_depth=None):
     """Extract LUT wave results at transect locations.
 
@@ -1650,14 +1668,12 @@ def extract_lut_at_transects(lut_result, transects, convert_dir_to_nautical=True
         # Try common depth variable names
         for var in ['depth', 'waterdepth', 'Depth', 'DEPTH', 'dps', 'DPS', 'bathymetry']:
             if var in ds.data_vars or var in ds.coords:
-                depth_values = ds[var].values
+                if ds[var].ndim == 3:
+                    print(f"  Depth array is 3D (shape {ds[var].shape}), using mean over first dimension")
+                depth_values = _mean_depth_map(ds[var])
                 # Ensure positive depth (some datasets use negative for depth below surface)
                 if np.nanmean(depth_values) < 0:
                     depth_values = -depth_values
-                # Handle 3D depth arrays (scenario/time x lat x lon) - reduce to 2D using mean
-                if depth_values.ndim == 3:
-                    print(f"  Depth array is 3D (shape {depth_values.shape}), using mean over first dimension")
-                    depth_values = np.nanmean(depth_values, axis=0)
                 print(f"  Using depth filtering: min_depth = {min_depth:.1f} m (variable: {var}, shape: {depth_values.shape})")
                 use_depth_filter = True
                 break
