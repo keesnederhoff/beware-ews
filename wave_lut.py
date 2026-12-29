@@ -32,6 +32,49 @@ LUT_CHUNK = 64
 
 
 # =============================================================================
+# Cache of the small per-LUT results that need a scan of a full variable
+# =============================================================================
+
+def _lut_cached(ds, key, compute):
+    """compute() once per LUT file, then read it back from <LUT>.cache.npz beside the netCDF.
+
+    Wind per scenario, the mean depth map and the LUT Hs at the query cell each scan a whole
+    variable (GBs), but never change for a given file. The cache belongs to one file size and
+    modification time and is rebuilt when either differs. Without a usable file or a writable
+    folder this simply computes.
+    """
+    src = Path(str(ds.encoding.get('source', ''))) if ds is not None else Path('')
+    if not src.is_file():
+        return compute()
+    st = src.stat()
+    stamp = np.array([st.st_size, st.st_mtime_ns], dtype=np.int64)
+    path = src.with_name(src.name + '.cache.npz')
+    store = {}
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            if np.array_equal(z['stamp'], stamp):
+                store = {k: z[k] for k in z.files}
+    except FileNotFoundError:
+        pass
+    except Exception as e:                       # damaged cache: rebuild it
+        print(f"  LUT cache not readable, rebuilding ({e})")
+    if key in store:
+        print(f"  '{key}' from LUT cache {path.name}")
+        return store[key]
+    value = np.asarray(compute())
+    store.update({'stamp': stamp, key: value})
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp.npz")
+    try:
+        np.savez(tmp, **store)
+        os.replace(tmp, path)                    # never leaves a half-written cache
+        print(f"  '{key}' written to LUT cache {path.name}")
+    except OSError as e:
+        print(f"  LUT cache not written ({e})")
+        tmp.unlink(missing_ok=True)
+    return value
+
+
+# =============================================================================
 # LUT Parsing Functions
 # =============================================================================
 
@@ -118,11 +161,12 @@ def extract_wind_per_scenario(ds: xr.Dataset, n_scen: int):
     ny, nx = ds.sizes[yname], ds.sizes[xname]
 
     # Sample at domain centre - SWAN LUT wind is spatially uniform per scenario
-    wu_pt = windu.isel({yname: ny // 2, xname: nx // 2})
-    wv_pt = windv.isel({yname: ny // 2, xname: nx // 2})
-    wu = np.asarray(wu_pt.values).astype(float)
-    wv = np.asarray(wv_pt.values).astype(float)
-    wmag = np.sqrt(wu**2 + wv**2)
+    def _wind_speed():
+        wu = np.asarray(windu.isel({yname: ny // 2, xname: nx // 2}).values).astype(float)
+        wv = np.asarray(windv.isel({yname: ny // 2, xname: nx // 2}).values).astype(float)
+        return np.sqrt(wu**2 + wv**2)
+
+    wmag = _lut_cached(ds, 'wind_speed', _wind_speed)
 
     if wmag.size != n_scen:
         nuse = min(wmag.size, n_scen)
@@ -1325,8 +1369,12 @@ def lut_values_at_point(lut, lon, lat, role='hs'):
     print(f"  LUT '{role}' at point ({lat:.4f}N, {lon:.4f}E): nearest valid cell "
           f"({lats[j, i]:.4f}N, {lons[j, i]:.4f}E), {dist[j, i] * 111.0:.1f} km away")
 
-    vals = maps.isel({ydim: int(j), xdim: int(i)}).values
-    return np.asarray(vals, dtype=float)
+    def _values():
+        return np.asarray(maps.isel({ydim: int(j), xdim: int(i)}).values, dtype=float)
+
+    # A multi-part LUT spans several files, so it has no single file to cache against
+    single = len(lut.get('datasets', [])) == 1
+    return _lut_cached(ds0, f"{maps.name}_n{maps.shape[0]}_j{j}_i{i}", _values) if single else _values()
 
 
 def extract_ww3_offshore_forcing(spatial_data, offshore_lon, offshore_lat,
@@ -1670,7 +1718,7 @@ def extract_lut_at_transects(lut_result, transects, convert_dir_to_nautical=True
             if var in ds.data_vars or var in ds.coords:
                 if ds[var].ndim == 3:
                     print(f"  Depth array is 3D (shape {ds[var].shape}), using mean over first dimension")
-                depth_values = _mean_depth_map(ds[var])
+                depth_values = _lut_cached(ds, f'mean_{var}', lambda: _mean_depth_map(ds[var]))
                 # Ensure positive depth (some datasets use negative for depth below surface)
                 if np.nanmean(depth_values) < 0:
                     depth_values = -depth_values
