@@ -1661,71 +1661,113 @@ class WaveRunupForecaster:
 # Tidal Prediction Functions
 # =============================================================================
 
-def predict_tide(
-    times: np.ndarray,
-    constituents: Dict[str, Dict[str, float]],
-    reference_time: datetime = None
-) -> np.ndarray:
+# Equilibrium argument V per constituent (Schureman 1958): multipliers of T, s, h, p, ps and a constant [deg],
+# with T = 15 deg/h from midnight UTC. Last item: which nodal correction (f, u) applies.
+_TIDE_ARGS = {
+    'SA':   (0, 0, 1, 0, 0, 0, None),     'SSA':  (0, 0, 2, 0, 0, 0, None),
+    'MM':   (0, 1, 0, -1, 0, 0, 'MM'),    'MSF':  (0, 2, -2, 0, 0, 0, None),
+    'MF':   (0, 2, 0, 0, 0, 0, 'MF'),
+    '2Q1':  (1, -4, 1, 2, 0, -90, 'O1'),  'Q1':   (1, -3, 1, 1, 0, -90, 'O1'),
+    'RHO':  (1, -3, 3, -1, 0, -90, 'O1'), 'O1':   (1, -2, 1, 0, 0, -90, 'O1'),
+    'M1':   (1, -1, 1, 1, 0, 90, None),   'P1':   (1, 0, -1, 0, 0, -90, None),
+    'S1':   (1, 0, 0, 0, 0, 180, None),   'K1':   (1, 0, 1, 0, 0, 90, 'K1'),
+    'J1':   (1, 1, 1, -1, 0, 90, 'J1'),   'OO1':  (1, 2, 1, 0, 0, 90, 'OO1'),
+    '2N2':  (2, -4, 2, 2, 0, 0, 'M2'),    'MU2':  (2, -4, 4, 0, 0, 0, 'M2'),
+    'N2':   (2, -3, 2, 1, 0, 0, 'M2'),    'NU2':  (2, -3, 4, -1, 0, 0, 'M2'),
+    'M2':   (2, -2, 2, 0, 0, 0, 'M2'),    'LAM2': (2, -1, 0, 1, 0, 180, 'M2'),
+    'L2':   (2, -1, 2, -1, 0, 180, 'M2'), 'T2':   (2, 0, -1, 0, 1, 0, None),
+    'S2':   (2, 0, 0, 0, 0, 0, None),     'R2':   (2, 0, 1, 0, -1, 180, None),
+    'K2':   (2, 0, 2, 0, 0, 0, 'K2'),     'M3':   (3, -3, 3, 0, 0, 0, 'M2'),
+}
+# Compound constituents: V, u add up and f multiplies, per (constituent, factor).
+_TIDE_COMPOUNDS = {
+    'M4': (('M2', 2),), 'M6': (('M2', 3),), 'M8': (('M2', 4),), 'S4': (('S2', 2),), 'S6': (('S2', 3),),
+    'MN4': (('M2', 1), ('N2', 1)), 'MS4': (('M2', 1), ('S2', 1)), 'MK3': (('M2', 1), ('K1', 1)),
+    '2MK3': (('M2', 2), ('K1', -1)), '2SM2': (('S2', 2), ('M2', -1)),
+}
+
+
+def _tide_f_vu(name: str, days_j2000: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Nodal factor f [-] and V + u [deg] of a constituent; days_j2000 = days since 2000-01-01 12:00 UTC."""
+    if name in _TIDE_COMPOUNDS:
+        f, vu = np.ones_like(days_j2000), np.zeros_like(days_j2000)
+        for part, factor in _TIDE_COMPOUNDS[name]:
+            fp, vup = _tide_f_vu(part, days_j2000)
+            f = f * fp ** abs(factor)
+            vu = vu + factor * vup
+        return f, vu
+    if name not in _TIDE_ARGS:
+        raise KeyError(f"no astronomical argument for tidal constituent '{name}'")
+
+    d = days_j2000
+    hour_angle = 360.0 * ((d + 0.5) % 1.0)            # T, 15 deg/h from midnight UTC
+    s = 218.3164477 + 13.17639648 * d                 # mean longitude of the moon
+    h = 280.4664567 + 0.98564736 * d                  # mean longitude of the sun
+    p = 83.3532465 + 0.11140353 * d                   # lunar perigee
+    ps = 282.9373 + 0.0000470684 * d                  # solar perigee
+    n = np.radians(125.0445479 - 0.05295377 * d)      # ascending lunar node
+
+    mt, ms, mh, mp, mps, const, nodal = _TIDE_ARGS[name]
+    v = mt * hour_angle + ms * s + mh * h + mp * p + mps * ps + const
+    # Nodal corrections, series in the node longitude (Schureman 1958; Doodson and Warburg 1941)
+    if nodal is None:
+        f, u = np.ones_like(d), np.zeros_like(d)
+    elif nodal == 'M2':
+        f, u = 1.0 - 0.037 * np.cos(n), -2.1 * np.sin(n)
+    elif nodal == 'O1':
+        f = 1.009 + 0.187 * np.cos(n) - 0.015 * np.cos(2 * n)
+        u = 10.8 * np.sin(n) - 1.3 * np.sin(2 * n) + 0.2 * np.sin(3 * n)
+    elif nodal == 'K1':
+        f = 1.006 + 0.115 * np.cos(n) - 0.009 * np.cos(2 * n)
+        u = -8.9 * np.sin(n) + 0.7 * np.sin(2 * n)
+    elif nodal == 'K2':
+        f = 1.024 + 0.286 * np.cos(n) + 0.008 * np.cos(2 * n)
+        u = -17.7 * np.sin(n) + 0.7 * np.sin(2 * n)
+    elif nodal == 'J1':
+        f = 1.013 + 0.168 * np.cos(n) - 0.017 * np.cos(2 * n)
+        u = -12.9 * np.sin(n) + 1.3 * np.sin(2 * n) - 0.2 * np.sin(3 * n)
+    elif nodal == 'OO1':
+        f = 1.103 + 0.650 * np.cos(n) + 0.032 * np.cos(2 * n)
+        u = -36.7 * np.sin(n) + 4.0 * np.sin(2 * n) - 0.6 * np.sin(3 * n)
+    elif nodal == 'MM':
+        f, u = 1.0 - 0.130 * np.cos(n), np.zeros_like(d)
+    elif nodal == 'MF':
+        f = 1.043 + 0.414 * np.cos(n)
+        u = -23.7 * np.sin(n) + 2.7 * np.sin(2 * n) - 0.4 * np.sin(3 * n)
+    return f, v + u
+
+
+def predict_tide(times: np.ndarray, constituents: Dict[str, Dict[str, float]]) -> np.ndarray:
     """
-    Predict tidal elevation using harmonic constituents.
-    
+    Predict tidal elevation from harmonic constants.
+
+        eta(t) = sum_i f_i(t) * H_i * cos(V_i(t) + u_i(t) - g_i)
+
+    V is the equilibrium argument (position of moon and sun at time t), u and f are the nodal corrections, and H, g
+    are the amplitude and the Greenwich phase lag. Without V (as before 2026-12-29) the tide has the right size but
+    the wrong timing: at Kwajalein it correlated -0.2 with the NOAA predictions.
+
     Parameters
     ----------
     times : np.ndarray
-        Array of datetime64 times for prediction
+        datetime64 times, UTC
     constituents : dict
-        Dictionary of tidal constituents with structure:
-        {'M2': {'amplitude': 0.467, 'phase': 128.0, 'speed': 28.984104}, ...}
-        - amplitude: in meters
-        - phase: in degrees (Greenwich phase lag)
-        - speed: in degrees per hour
-    reference_time : datetime, optional
-        Reference time for phase calculation (default: 2000-01-01 00:00:00 UTC)
-    
+        {'M2': {'amplitude': 0.467, 'phase': 128.0, 'speed': 28.984104}, ...}: amplitude in m, phase = Greenwich
+        phase lag (NOAA "phase GMT") in degrees. 'speed' is not used: the speed follows from the arguments.
+
     Returns
     -------
     np.ndarray
         Tidal elevation in meters above mean sea level
-        
-    Notes
-    -----
-    Tidal prediction formula:
-    η(t) = Σ H_i * cos(ω_i * t - φ_i)
-    
-    where:
-    - H_i = amplitude of constituent i
-    - ω_i = angular speed of constituent i (degrees/hour)
-    - φ_i = phase lag (degrees)
-    - t = time since reference (hours)
     """
-    if reference_time is None:
-        reference_time = datetime(2000, 1, 1, 0, 0, 0)
-    
-    # Convert times to hours since reference
-    ref_time_np = np.datetime64(reference_time)
-    time_hours = (times - ref_time_np) / np.timedelta64(1, 'h')
-    
-    # Initialize tide elevation
+    times = np.asarray(times, dtype='datetime64[ns]')
+    days = (times - np.datetime64('2000-01-01T12:00:00', 'ns')) / np.timedelta64(1, 'D')
     tide = np.zeros(len(times))
-    
-    # Sum contributions from all constituents
     for name, params in constituents.items():
-        amplitude = params['amplitude']
-        phase_deg = params['phase']
-        speed_deg_per_hour = params['speed']
-        
-        # Skip constituents with zero amplitude
-        if amplitude == 0.0:
+        if params['amplitude'] == 0.0:
             continue
-        
-        # Convert to radians
-        phase_rad = np.radians(phase_deg)
-        speed_rad_per_hour = np.radians(speed_deg_per_hour)
-        
-        # Calculate constituent contribution
-        argument = speed_rad_per_hour * time_hours - phase_rad
-        tide += amplitude * np.cos(argument)
-    
+        f, vu = _tide_f_vu(name, days)
+        tide += f * params['amplitude'] * np.cos(np.radians(vu - params['phase']))
     return tide
 
 
